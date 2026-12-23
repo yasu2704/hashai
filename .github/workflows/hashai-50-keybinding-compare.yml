@@ -1,0 +1,183 @@
+name: 'hashai #50 keybinding comparison'
+"on":
+  push:
+    branches: [ci/50-keybinding-compare]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.event_name == 'push' && github.repository == 'yasu2704/hashai' && github.ref == 'refs/heads/ci/50-keybinding-compare' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Compare the two fixed trees and classify Bash and Fish independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          phase=isolated-workspace
+          trap 'printf "HOLD: %s\n" "$phase"' ERR
+          root=$(mktemp -d "$RUNNER_TEMP/hashai-50.XXXXXXXX")
+          trap 'rm -rf -- "$root"' EXIT
+          mkdir "$root"/{rustup,cargo,setup}
+          common=(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 CI=true
+            "CARGO_HOME=$root/cargo" "RUSTUP_HOME=$root/rustup" CARGO_TERM_COLOR=never
+            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+            GIT_ASKPASS=/bin/false)
+          repo=https://github.com/yasu2704/hashai.git
+          base=ca6af9d4d296aa04825d5351f96871f465220ea3
+          candidate=eb2674c963f13b99aee5f5db9318b8a2ba028ac8
+          deadline=$(date -u -d '2026-12-24T12:57:24Z' +%s)
+          time_left() { test "$(date -u +%s)" -lt "$deadline"; }
+          phase=deadline-expired
+          time_left
+
+          phase=runner-version-mismatch
+          source /etc/os-release
+          [[ $ID == ubuntu && $VERSION_ID == 26.04 ]]
+          bash_version=$(/bin/bash --noprofile --norc -c '
+            ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 2))) &&
+            printf "%s.%s.%s\n" "${BASH_VERSINFO[@]:0:3}"')
+          # Compare the version numbers, not package metadata or a substituted shell.
+          [[ $bash_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          phase=fish-setup-unavailable
+          fish_bin=/usr/bin/fish
+          if [[ ! -x $fish_bin ]]; then
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y fish \
+              >"$root/setup/fish.log" 2>&1
+          fi
+          phase=fish-version-mismatch
+          [[ $("$fish_bin" --version 2>"$root/setup/fish-version.log") == 'fish, version 4.2.1' ]]
+          phase=rust-toolchain-unavailable
+          rustup=$(command -v rustup)
+          setup=("${common[@]}" "HOME=$root/setup" "TMPDIR=$root/setup")
+          "${setup[@]}" "$rustup" toolchain install 1.100.1 --profile minimal \
+            >"$root/setup/rust.log" 2>&1
+          rustc=$("${setup[@]}" "$rustup" which --toolchain 1.100.1 rustc)
+          [[ $rustc == /* && -f $rustc && -x $rustc ]]
+          rust_version=$("${setup[@]}" "$rustc" --version)
+          [[ $rust_version == 'rustc 1.100.1 '* ]]
+          common+=("RUSTC=$rustc")
+          setup+=("RUSTC=$rustc")
+          image=${ImageVersion:-unknown}
+          [[ $image =~ ^[0-9.]+$ ]] || image=unknown
+          printf 'Runner: Ubuntu %s, image %s; Bash %s; Fish 4.2.1; rustc 1.100.1\n' \
+            "$VERSION_ID" "$image" "$bash_version"
+
+          checkout() {
+            local dir=$1 sha=$2 tree=$3
+            mkdir "$dir"
+            local -a git_cmd=("${setup[@]}" git -C "$dir" -c core.hooksPath=/dev/null -c credential.helper=)
+            "${git_cmd[@]}" -c init.templateDir= init -q &&
+              "${git_cmd[@]}" fetch -q --no-tags --depth=1 "$repo" "$sha" &&
+              "${git_cmd[@]}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD &&
+              [[ $("${git_cmd[@]}" rev-parse HEAD) == "$sha" &&
+                 $("${git_cmd[@]}" rev-parse 'HEAD^{tree}') == "$tree" &&
+                 -z $("${git_cmd[@]}" status --porcelain) ]] &&
+              [[ $("${git_cmd[@]}" hash-object Cargo.lock) == 18e9603a81db3e598096a320abbe727f7e237b6c ]]
+          }
+          phase=real-pty-unavailable
+          python3 -c 'import os, pty; master, slave = pty.openpty(); assert os.isatty(master) and os.isatty(slave)'
+          phase=fixed-source-verification-failed
+          checkout "$root/base" "$base" 21b482dde9878cd2994eaad418376c2b58b797b7 \
+            >"$root/setup/base.log" 2>&1
+          checkout "$root/candidate" "$candidate" 3e511f769f1138f0398cdd0dc7cb6de6c831592b \
+            >"$root/setup/candidate.log" 2>&1
+          cmp -s "$root/base/Cargo.lock" "$root/candidate/Cargo.lock"
+          printf 'Verified Base: %s; #49: %s; common Cargo.lock: 18e9603a81db3e598096a320abbe727f7e237b6c\n' \
+            "$base" "$candidate"
+          phase=locked-dependencies-unavailable
+          (cd "$root/base"; "${setup[@]}" "$rustup" run 1.100.1 cargo fetch --locked) \
+            >"$root/setup/deps.log" 2>&1
+
+          # Do not publish output from tests. Recognize only exact harness result
+          # markers or an actual typed doctor report in the original assertion.
+          test_name=live_keybinding_harness_has_real_shell_semantics_when_shells_are_available
+          classify() {
+            python3 - "$@" <<'PY'
+          import ast
+          import json
+          import sys
+          from pathlib import Path
+
+          shell, status, name, path = sys.argv[1:]
+          lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+          if shell == "bash":
+              ran = (lines.count("running 1 test") == 1 and
+                     (lines.count(f"test {name} ... ok") +
+                      lines.count(f"test {name} ... FAILED")) == 1)
+              passed = ran and status == "0" and lines.count(f"test {name} ... ok") == 1
+              prefix, decode = "bash: ", json.loads
+              expected = "configured keybinding ownership was not confirmed after loading the artifact"
+              observed = "WARN_POST_LOAD_OWNERSHIP"
+          else:
+              passed = status == "0" and lines.count("Fish commandline PTY integration checks passed.") == 1
+              ran = True
+              prefix, decode = "AssertionError: ", ast.literal_eval
+              expected = "keybinding inspection could not run"
+              observed = "WARN_INSPECTION_COULD_NOT_RUN"
+          if passed:
+              print("PASS")
+              raise SystemExit
+          if status != "0" and ran:
+              for line in lines:
+                  _, sep, payload = line.partition(prefix)
+                  if not sep or (shell == "fish" and not line.startswith(prefix)):
+                      continue
+                  try:
+                      report = decode(payload)
+                      assert report["schema_version"] == 2 and report["mode"] == "live"
+                      matches = [check for check in report["checks"] if check["id"] == "keybinding"]
+                      assert len(matches) == 1 and matches[0]["status"] == "WARN"
+                      if matches[0]["message"] == expected:
+                          print(observed)
+                          raise SystemExit
+                  except (AssertionError, KeyError, SyntaxError, TypeError, ValueError):
+                      pass
+          print("OTHER_FAILURE" if status != "0" else "NO_REQUIRED_COMPLETION_MARKER")
+          PY
+          }
+
+          measure() (
+            set -euo pipefail
+            local side=$1 shell=$2 scratch="$root/$1-$2" rc=0
+            if ! time_left; then printf 'NOT_RUN_DEADLINE\n'; return; fi
+            mkdir -p "$scratch"/{home,tmp,config,data,cache,state,target}
+            cd "$root/$side"
+            isolated=("${common[@]}" "HOME=$scratch/home" "TMPDIR=$scratch/tmp"
+              "XDG_CONFIG_HOME=$scratch/config" "XDG_DATA_HOME=$scratch/data"
+              "XDG_CACHE_HOME=$scratch/cache" "XDG_STATE_HOME=$scratch/state"
+              "CARGO_TARGET_DIR=$scratch/target" CARGO_NET_OFFLINE=true SHELL=/bin/bash)
+            if [[ $shell == bash ]]; then
+              "${isolated[@]}" "$rustup" run 1.100.1 cargo test --locked --all-features \
+                --test doctor_cli "$test_name" -- --exact >"$scratch/test.log" 2>&1 || rc=$?
+            else
+              if ! "${isolated[@]}" "$rustup" run 1.100.1 cargo build --locked \
+                >"$scratch/build.log" 2>&1; then
+                printf 'NOT_RUN_BUILD_FAILED\n'; return
+              fi
+              if [[ ! -x $scratch/target/debug/hashai ]]; then
+                printf 'NOT_RUN_BUILD_FAILED\n'; return
+              fi
+              if ! time_left; then printf 'NOT_RUN_DEADLINE\n'; return; fi
+              "${isolated[@]}" HASHAI_FISH_TEST_TIMEOUT=20 "HASHAI_BIN=$scratch/target/debug/hashai" \
+                "HASHAI_FISH_BIN=$fish_bin" /bin/bash tests/fish_commandline_integration.sh \
+                >"$scratch/test.log" 2>&1 || rc=$?
+            fi
+            classify "$shell" "$rc" "$test_name" "$scratch/test.log"
+          )
+
+          phase=comparison-transcript-unavailable
+          good=true
+          {
+            printf '| Fixed source | Bash | Fish |\n|---|---|---|\n'
+            for side in base candidate; do
+              bash_result=$(measure "$side" bash)
+              fish_result=$(measure "$side" fish)
+              printf '| %s | %s | %s |\n' "$side" "$bash_result" "$fish_result"
+              if [[ $bash_result != PASS || $fish_result != PASS ]]; then good=false; fi
+            done
+          } >"$root/comparison.md"
+          cat "$root/comparison.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ $good != true ]]; then exit 1; fi
