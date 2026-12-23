@@ -388,12 +388,47 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
 
 fn keymap_harness_script(shell: &Shell) -> String {
     match shell {
-        Shell::Bash => r#"classify() { case "$1" in *'__hashai_bash_replace_line'*) printf owner;; '') printf unbound;; *) printf foreign;; esac; }
-mapping() { { bind -S 2>/dev/null; bind -X 2>/dev/null; } | grep -F -- "\"$2\\000\""; }
-pre=$(mapping "$1" "$2")
+        Shell::Bash => r#"classify() {
+    case "$1" in
+        '') printf unbound;;
+        foreign:*|*$'\n'foreign:*) printf foreign;;
+        owner:*) printf owner;;
+        *) printf foreign;;
+    esac
+}
+mapping() {
+    local bare="\"$2\"" legacy="\"$2\\000\"" row rhs macros commands
+    # The command substitution confines this to the inspection, not startup.
+    shopt -u nocasematch
+    # A failed listing can contain partial rows: require both complete
+    # queries before classifying any of their output.
+    macros=$(bind -S 2>/dev/null) || return 1
+    commands=$(bind -X 2>/dev/null) || return 1
+    while IFS= read -r row; do
+        if [[ $row == *"$legacy"* ]]; then
+            printf 'foreign:%s\n' "$row"
+        fi
+    done <<< "$macros"
+    while IFS= read -r row; do
+        # Bash 5.2 uses a colon and the prefix-key NUL sentinel; Bash 5.3
+        # can use a space and the bare key. Match the whole quoted key.
+        case "$row" in
+            "$legacy: "*) rhs=${row#"$legacy: "};;
+            "$bare: "*) rhs=${row#"$bare: "};;
+            "$bare "*) rhs=${row#"$bare "};;
+            *) continue;;
+        esac
+        if [ "$rhs" = '"__hashai_bash_replace_line"' ]; then
+            printf 'owner:%s\n' "$row"
+        else
+            printf 'foreign:%s\n' "$row"
+        fi
+    done <<< "$commands"
+}
+pre=$(mapping "$1" "$2") || exit 1
 printf 'HASHAI_PRE:%s\n' "$(classify "$pre")"
 source "$1"
-post=$(mapping "$1" "$2")
+post=$(mapping "$1" "$2") || exit 1
 printf 'HASHAI_POST:%s\n' "$(classify "$post")"
 [[ $pre == "$post" ]] && printf 'HASHAI_UNCHANGED:yes\n' || printf 'HASHAI_UNCHANGED:no\n'"#.to_owned(),
         Shell::Zsh => r#"classify() { case "$1" in *'__hashai_zsh_replace_buffer'*) print -r -- owner;; *undefined-key*|'') print -r -- unbound;; *) print -r -- foreign;; esac; }
@@ -952,6 +987,243 @@ mod tests {
         assert!(fish.contains("source $__fish_config_dir/conf.d/hashai.fish"));
         assert!(fish.find("emit fish_prompt").unwrap() < fish.find("pre_default").unwrap());
         assert!(!fish.contains("source $argv[1]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_keymap_probe_matches_exact_shell_command_records() {
+        let setup = r#"shopt -s nocasematch
+phase=pre
+source() { phase=post; }
+bind() {
+    case "$1:$phase" in
+        -S:*) printf '%s\n' "$MACROS";;
+        -X:pre) printf '%s\n' "$PRE_X";;
+        -X:post) printf '%s\n' "$POST_X";;
+        *) return 2;;
+    esac
+}"#;
+        let script = format!(
+            "{setup}\n{}\nshopt -q nocasematch",
+            keymap_harness_script(&Shell::Bash)
+        );
+        let legacy = r#""\C-x\000": "__hashai_bash_replace_line""#;
+        let current = r#""\C-x" "__hashai_bash_replace_line""#;
+        let cases = [
+            (
+                "legacy",
+                r"\C-x",
+                "",
+                legacy,
+                "",
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "current",
+                r"\C-x",
+                "",
+                current,
+                "",
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "legacy Ctrl-G",
+                r"\C-g",
+                "",
+                r#""\C-g": "__hashai_bash_replace_line""#,
+                "",
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "longer prefix sequence",
+                r"\C-x",
+                "",
+                r#""\C-x\C-r" "__hashai_bash_replace_line""#,
+                "",
+                true,
+                "unbound",
+                "unbound",
+                Status::Warn,
+            ),
+            (
+                "handler lookalike",
+                r"\C-x",
+                "",
+                r#""\C-x" "__hashai_bash_replace_line_extra""#,
+                "",
+                true,
+                "unbound",
+                "foreign",
+                Status::Warn,
+            ),
+            (
+                "case-sensitive handler name",
+                r"\C-x",
+                r#""\C-x" "__HASHAI_BASH_REPLACE_LINE""#,
+                current,
+                "",
+                true,
+                "foreign",
+                "owner",
+                Status::Warn,
+            ),
+            (
+                "foreign exact pre-binding",
+                r"\C-x",
+                r#""\C-x" "printf foreign""#,
+                current,
+                "",
+                true,
+                "foreign",
+                "owner",
+                Status::Warn,
+            ),
+            (
+                "macro text is not ownership",
+                r"\C-x",
+                "",
+                "",
+                legacy,
+                true,
+                "foreign",
+                "foreign",
+                Status::Warn,
+            ),
+            (
+                "disabled macro unchanged",
+                r"\C-x",
+                "",
+                "",
+                legacy,
+                false,
+                "foreign",
+                "foreign",
+                Status::Pass,
+            ),
+            (
+                "existing owner unchanged",
+                r"\C-x",
+                current,
+                current,
+                "",
+                true,
+                "owner",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "disabled owner is not safe",
+                r"\C-x",
+                current,
+                current,
+                "",
+                false,
+                "owner",
+                "owner",
+                Status::Warn,
+            ),
+        ];
+        for (name, key, pre_x, post_x, macros, enabled, pre, post, expected) in cases {
+            let output = Command::new("/bin/bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    &script,
+                    "probe",
+                    "fixture",
+                    key,
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("PRE_X", pre_x)
+                .env("POST_X", post_x)
+                .env("MACROS", macros)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}");
+            let output = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                output.contains(&format!("HASHAI_PRE:{pre}\n")),
+                "{name}: {output}"
+            );
+            assert!(
+                output.contains(&format!("HASHAI_POST:{post}\n")),
+                "{name}: {output}"
+            );
+            assert_eq!(keymap_result(&output, enabled).status, expected, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_keymap_probe_rejects_failed_listings_even_with_partial_rows() {
+        let setup = r#"phase=pre
+source() { phase=post; printf '%s\n' FIXTURE_SOURCE_CALLED; }
+bind() {
+    if [[ $1 == "$FAILED_QUERY" && $phase == "$FAILED_PHASE" ]]; then
+        printf '%s\n' "$PARTIAL"
+        return 1
+    fi
+    case "$1:$phase" in
+        -X:post) printf '%s\n' '"\C-x" "__hashai_bash_replace_line"';;
+        -S:*|-X:pre) :;;
+        *) return 2;;
+    esac
+}"#;
+        let script = format!("{setup}\n{}", keymap_harness_script(&Shell::Bash));
+        for phase in ["pre", "post"] {
+            for query in ["-S", "-X"] {
+                for (label, partial) in [
+                    ("empty", ""),
+                    ("legacy", r#""\C-x\000": "__hashai_bash_replace_line""#),
+                    ("modern", r#""\C-x" "__hashai_bash_replace_line""#),
+                ] {
+                    let output = Command::new("/bin/bash")
+                        .args([
+                            "--noprofile",
+                            "--norc",
+                            "-c",
+                            &script,
+                            "probe",
+                            "fixture",
+                            r"\C-x",
+                        ])
+                        .env_clear()
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("FAILED_PHASE", phase)
+                        .env("FAILED_QUERY", query)
+                        .env("PARTIAL", partial)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    assert_eq!(output.status.code(), Some(1), "{phase} {query} {label}");
+                    assert!(
+                        !stdout.contains("HASHAI_POST:") && !stdout.contains("HASHAI_UNCHANGED:"),
+                        "{phase} {query} {label}"
+                    );
+                    assert_eq!(
+                        stdout.contains("HASHAI_PRE:"),
+                        phase == "post",
+                        "{phase} {query} {label}"
+                    );
+                    assert_eq!(
+                        stdout.contains("FIXTURE_SOURCE_CALLED"),
+                        phase == "post",
+                        "{phase} {query} {label}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
