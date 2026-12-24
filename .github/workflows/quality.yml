@@ -1,146 +1,198 @@
-name: quality
+name: "Fish #53 paired observation"
 
 on:
-  pull_request:
   push:
-    branches: [main, 'fix/*', 'ci/*']
+    branches: [ci/53-fish-paired-observation-v2]
+
+permissions:
+  contents: read
 
 jobs:
-  bash-readline:
-    name: Bash Readline integration (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  observe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install supported Bash and ShellCheck
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            if ! command -v shellcheck >/dev/null 2>&1; then
-              sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes shellcheck
-            fi
-            command -v bash
-            command -v shellcheck
-            shellcheck --version
-            echo "BASH_BIN=$(command -v bash)" >> "$GITHUB_ENV"
-          else
-            brew install bash shellcheck
-            echo "BASH_BIN=$(brew --prefix bash)/bin/bash" >> "$GITHUB_ENV"
-          fi
-      - run: $BASH_BIN -c 'test "${BASH_VERSINFO[0]}" -gt 5 || { test "${BASH_VERSINFO[0]}" -eq 5 && test "${BASH_VERSINFO[1]}" -ge 2; }'
-      - run: cargo build
-      - run: $BASH_BIN -n shell/hashai.bash tests/bash_readline_integration.sh
-      - run: shellcheck -x -P tests shell/hashai.bash tests/bash_readline_integration.sh
-      - run: HASHAI_BIN=target/debug/hashai HASHAI_BASH_BIN=$BASH_BIN $BASH_BIN tests/bash_readline_integration.sh
-      - name: Bash 4 syntax contract
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          docker run --rm -v "$PWD:/src:ro" bash:4.4 bash -n /src/shell/hashai.bash
-          docker run --rm -v "$PWD:/src:ro" bash:4.4 bash -c 'source /src/shell/hashai.bash; declare -F __hashai_bash_replace_line'
-
-  zsh-zle:
-    name: Zsh ZLE integration (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install supported Zsh
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            if ! command -v zsh >/dev/null 2>&1; then
-              sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes zsh
-            fi
-            command -v zsh
-            zsh --version
-            echo "ZSH_BIN=$(command -v zsh)" >> "$GITHUB_ENV"
-          else
-            echo "ZSH_BIN=$(command -v zsh)" >> "$GITHUB_ENV"
-          fi
-      - run: $ZSH_BIN -fc 'autoload -Uz is-at-least; is-at-least 5.8'
-      - run: cargo build
-      - run: $ZSH_BIN -n shell/hashai.zsh
-      - run: HASHAI_ZSH_BIN=$ZSH_BIN python3 -m unittest tests/zsh_zle_pty_test.py
-      - run: HASHAI_BIN=target/debug/hashai HASHAI_ZSH_BIN=$ZSH_BIN bash tests/zsh_zle_integration.sh
-
-  fish-commandline:
-    name: Fish commandline integration (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install supported Fish
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            if ! command -v fish >/dev/null 2>&1; then sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes fish; fi
-            fish_bin=$(command -v fish)
-          else
-            brew install fish
-            fish_bin=$(brew --prefix fish)/bin/fish
-          fi
-          test -x "$fish_bin"
-          "$fish_bin" --version
-          echo "FISH_BIN=$fish_bin" >> "$GITHUB_ENV"
-      - run: $FISH_BIN --version | grep -Eq 'fish, version ([4-9]|3\.[6-9])'
-      - run: cargo build
-      - run: $FISH_BIN -n shell/hashai.fish
-      - run: HASHAI_FISH_TEST_TIMEOUT=20 HASHAI_FISH_BIN=$FISH_BIN python3 -m unittest tests/fish_pty_test.py
-      - run: HASHAI_FISH_TEST_TIMEOUT=20 HASHAI_BIN=target/debug/hashai HASHAI_FISH_BIN=$FISH_BIN bash tests/fish_commandline_integration.sh
-      - name: Fish 3.6 process-exit and syntax contract
-        if: matrix.os == 'ubuntu-latest'
-        timeout-minutes: 2
-        run: |
-          trace_dir=$(mktemp -d)
-          interrupt_trace_dir=$(mktemp -d)
-          chmod 777 "$trace_dir" "$interrupt_trace_dir"
-          docker run --rm --entrypoint fish purefish/docker-fish:3.6.3 --version
-          docker run --rm -v "$PWD:/src:ro" --entrypoint fish purefish/docker-fish:3.6.3 -n /src/shell/hashai.fish
-          docker run --rm -v "$PWD:/src:ro" --entrypoint fish purefish/docker-fish:3.6.3 -n /src/tests/fish_process_exit_probe.fish
-          docker run --rm -v "$PWD:/src:ro" -v "$trace_dir:/trace" --entrypoint fish purefish/docker-fish:3.6.3 /src/tests/fish_process_exit_probe.fish /trace
-          docker run --rm -v "$PWD:/src:ro" -v "$interrupt_trace_dir:/trace" --entrypoint fish purefish/docker-fish:3.6.3 /src/tests/fish_process_exit_probe.fish /trace interrupt
-
-  quality:
-    name: ${{ matrix.os }} quality
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo test --all-targets --all-features
-      - run: cargo build --all-targets --all-features
-      - name: Static doctor smoke
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Compare the two fixed revisions on one runner
+        shell: bash
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            shell=zsh
-            command -v "$shell"
-            "$shell" -fc 'autoload -Uz is-at-least; is-at-least 5.8'
-          elif bash -c 'test "${BASH_VERSINFO[0]}" -gt 5 || { test "${BASH_VERSINFO[0]}" -eq 5 && test "${BASH_VERSINFO[1]}" -ge 2; }'; then
-            shell=bash
-          else
-            shell=zsh
-            command -v "$shell"
-            "$shell" -fc 'autoload -Uz is-at-least; is-at-least 5.8'
-          fi
-          set +e
-          HASHAI_CODEX_BIN="$PWD/definitely-missing-codex" target/debug/hashai doctor --format json --shell "$shell" > doctor-report.json
-          status=$?
-          set -e
-          test "$status" = 3
-          python3 -c 'import json; r=json.load(open("doctor-report.json")); required={"platform","shell.kind","shell.version","json_processing","outside_git_repository"}; assert r["schema_version"] == 2 and r["mode"] == "static" and r["exit"] == 3; assert all(next(c for c in r["checks"] if c["id"] == i)["status"] == "PASS" for i in required); assert all(c["exit"] in (0,3) for c in r["checks"])'
+          set -euo pipefail
+          base=d621d40555fcd64b4ae3869b8f26cceafaf933a0
+          candidate=754dae28dbde092dc94b7ed464336d036b0cfe59
+          src=tests/fish_commandline_integration.sh
+          original=a4677d5d1f460b001dbc16e4ec18cf2654323373
+          phase=source
+          trap 'echo "pair preflight or run failed: $phase"' ERR
+          test "$GITHUB_EVENT_NAME:$GITHUB_REF" = push:refs/heads/ci/53-fish-paired-observation-v2
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$candidate"
+          test "$(git rev-parse HEAD~2)" = "$base"
+          test "$(git rev-parse "$base^{tree}")" = 6531ea63e4e34654e3aecdf3a18375d922cc7133
+          test "$(git rev-parse "$candidate^{tree}")" = f8bfbcab9ffdba08dd0dd406bcede3cfa5cd43b4
+          test "$(git rev-parse "$base:$src")" = "$original"
+          test "$(git rev-parse "$candidate:$src")" = "$original"
+          observed=$(git rev-parse "HEAD:$src")
+          test "$observed" != "$original"
+          test "$(git hash-object "$src")" = "$observed"
+          phase=image
+          . /etc/os-release
+          test "$ID:$VERSION_ID:$VERSION_CODENAME" = ubuntu:26.04:resolute
+          [[ "$PRETTY_NAME" == "Ubuntu 26.04.1 LTS"* ]]
+          test "$(uname -m):${ImageVersion:-unknown}" = x86_64:20261214.36.1
+          test "$(rustc +stable -V)" = 'rustc 1.100.1 (20ddd0171 2026-11-25)'
+          phase=packages
+          p=$(mktemp -d "$RUNNER_TEMP/fish53.XXXXXX")
+          source_list=/etc/apt/sources.list.d/ubuntu.sources
+          phase=package-preview
+          opts=(-o "Dir::Etc::sourcelist=$source_list" -o Dir::Etc::sourceparts=- -o APT::Get::AllowUnauthenticated=false -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowWeakRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false)
+          pkgver=4.2.1-3.2
+          apt-get "${opts[@]}" --print-uris download "fish=$pkgver" "fish-common=$pkgver" >"$p/uris" 2>"$p/preview-errors"
+          phase=package-source
+          python3 - "$source_list" "$p/uris" <<'PY'
+          import pathlib, re, shlex, sys
+
+          mirror = "mirror+file:/etc/apt/apt-mirrors.txt"
+          keyring = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+          hosts = ("azure.archive.ubuntu.com", "us-east-2.ec2.archive.ubuntu.com",
+                   "archive.ubuntu.com", "security.ubuntu.com")
+          official = {f"{scheme}://{host}/ubuntu" for scheme in ("http", "https") for host in hosts}
+          wanted = {"fish_4.2.1-3.2_amd64v3.deb", "fish-common_4.2.1-3.2_all.deb"}
+
+          def need(value, reason):
+              if not value:
+                  raise SystemExit("APT verification: " + reason)
+
+          def verify(sources, read_mirrors, preview):
+              # Fail closed on source options we do not model, including Trusted/Allow-*.
+              allowed = set("types uris suites components signed-by enabled architectures architectures-add architectures-remove".split())
+              roots = set()
+              stripped = "\n".join(line for line in sources.splitlines() if not line.lstrip().startswith("#"))
+              for group in re.split(r"\n[ \t]*\n", stripped.strip()):
+                  fields = {}
+                  for line in group.splitlines():
+                      if line[:1].isspace() and fields:
+                          fields[key] += " " + line.strip()
+                          continue
+                      key, sep, val = line.partition(":")
+                      key = key.lower()
+                      need(sep and key not in fields, "invalid source stanza")
+                      fields[key] = val.strip()
+                  if fields.get("enabled", "yes").lower() == "no":
+                      continue
+                  need(fields.keys() <= allowed, "unexpected source option")
+                  need(fields.get("signed-by") == keyring, "unexpected archive keyring")
+                  types = set(fields.get("types", "").split())
+                  need(types and types <= {"deb", "deb-src"}, "unexpected source type")
+                  if "deb" not in types:
+                      continue
+                  uris = fields.get("uris", "").split()
+                  need(uris, "missing source URI")
+                  for uri in uris:
+                      root = uri.removesuffix("/")
+                      need(root == mirror or root in official, "unsupported source")
+                      roots.add(root)
+              need(roots, "missing binary source")
+              if mirror in roots:
+                  rows = [line.split() for line in read_mirrors().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+                  need(rows, "empty mirror list")
+                  for row in rows:
+                      need(1 <= len(row) <= 2 and (len(row) == 1 or row[1] in ("priority:1", "priority:2", "priority:3")), "unexpected mirror options")
+                      root = row[0].removesuffix("/")
+                      need(root in official, "unsupported mirror target")
+                      roots.add(root)
+                  # APT can spell a local file URI with an empty authority.
+                  roots.add("mirror+file:///etc/apt/apt-mirrors.txt")
+              names = []
+              for line in preview.splitlines():
+                  if not line.startswith("'"):
+                      continue
+                  try:
+                      uri = shlex.split(line)[0]
+                  except (ValueError, IndexError):
+                      need(False, "malformed archive preview")
+                  # Compare the URI, not APT's local destination name (..._amd64.deb).
+                  matches = [root for root in roots if uri.startswith(root + "/")]
+                  need(len(matches) == 1, "archive source not in verified configuration")
+                  directory, sep, name = uri[len(matches[0]) + 1:].rpartition("/")
+                  need(sep and directory == "pool/universe/f/fish", "unexpected archive directory")
+                  need(name in wanted, "unexpected package version or architecture")
+                  names.append(name)
+              need(sorted(names) == sorted(wanted), "missing or duplicate archive")
+
+          try:
+              path = pathlib.Path
+              verify(path(sys.argv[1]).read_text(), lambda: path("/etc/apt/apt-mirrors.txt").read_text(), path(sys.argv[2]).read_text())
+          except (OSError, UnicodeError):
+              need(False, "cannot read package verification input")
+          PY
+          phase=package-install
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${opts[@]}" --yes --reinstall install "fish=$pkgver" "fish-common=$pkgver" >"$p/install" 2>&1
+          phase=unpacked-archives
+          grep -Fq 'fish_4.2.1-3.2_amd64v3.deb' "$p/install"
+          grep -Fq 'fish-common_4.2.1-3.2_all.deb' "$p/install"
+          phase=installed-package-metadata
+          test "$(dpkg-query -W -f='${Version}:${Architecture}' fish)" = "$pkgver:amd64"
+          test "$(dpkg-query -W -f='${Version}:${Architecture}' fish-common)" = "$pkgver:all"
+          test "$(readlink -f "$(command -v fish)")" = /usr/bin/fish
+          test "$(/usr/bin/fish --version)" = 'fish, version 4.2.1'
+          echo 'matched: Ubuntu 26.04.1 image 20261214.36.1, x86_64, fish 4.2.1-3.2 amd64v3, rustc 1.100.1'
+          phase=build
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          for side in base candidate; do
+            dir="$p/$side"
+            mkdir -p "$dir"/{home,tmp,target}
+            git worktree add --quiet --detach "$dir/work" "${!side}"
+            test "$(git -C "$dir/work" rev-parse HEAD)" = "${!side}"
+            test "$(git hash-object "$dir/work/$src")" = "$original"
+            cp -- "$src" "$dir/work/$src"
+            test "$(git hash-object "$dir/work/$src")" = "$observed"
+            (cd "$dir/work"; HOME="$dir/home" TMPDIR="$dir/tmp" CARGO_TARGET_DIR="$dir/target" cargo +stable build --locked) >"$dir/build-log" 2>&1
+          done
+          phase=paired-test
+          python3 - "$p" <<'PY'
+          import ctypes, os, pathlib, re, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          # Track only descendants of this diagnostic. Do not print or inspect command lines.
+          if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+              sys.exit("cannot isolate descendant accounting; tests not run")
+          number = r"(?:\d+|unknown)"
+          mode = r"(?:success|review|dangerous|multiline|noauto|blocking|interruptible|failure|timeout|cancel|empty|malformed|status-[1-9])"
+          row = re.compile(r"f53 \d+ \d+ " + mode + r" (?:insert|default) (?:normal|unsupported|dispatch|success|failure|cleanup) [12] \d+ \d+ " +
+                           number + " " + number + r" (?:[A-Za-z]|unknown) " + (number + " ") * 3 + r"(?:yes|no|unknown) (?:yes|no|unknown)")
+          print("f53 columns: ordinal line mode map variant sample monotonic_ns pid ppid pgid state start_ticks worker_pid worker_pgid pid_match pgid_match", flush=True)
+          bad = False
+          for side in ("base", "candidate"):
+              d = root / side
+              obs = d / "observations"
+              obs.touch(exist_ok=False)
+              env = dict(os.environ, HOME=str(d/"home"), TMPDIR=str(d/"tmp"), HASHAI_BIN=str(d/"target/debug/hashai"),
+                         HASHAI_FISH_BIN="/usr/bin/fish", HASHAI_FISH_TEST_TIMEOUT="20", F53_OBS=str(obs))
+              with (d/"test-log").open("wb") as out:
+                  rc = subprocess.run(["bash","tests/fish_commandline_integration.sh"], cwd=d/"work", env=env, stdout=out, stderr=subprocess.STDOUT).returncode
+              live = False
+              while True:
+                  try:
+                      pid, _ = os.waitpid(-1, os.WNOHANG)
+                  except ChildProcessError:
+                      break
+                  if pid == 0:
+                      live = True
+                      break
+              lines = obs.read_bytes().splitlines()
+              job_assert = bool(re.search(br"^Fish job entry remains after widget return: [0-9]", (d/"test-log").read_bytes(), re.M))
+              complete = bool(lines) or not job_assert
+              for raw in lines:
+                  line = raw.decode("ascii", errors="replace")
+                  if row.fullmatch(line):
+                      print(side, line)
+                  else:
+                      complete = False
+              print(f"side={side} exit={rc} job_assertion_seen={int(job_assert)} observation_rows={len(lines)} records_complete={int(complete)} surviving_descendant={int(live)}", flush=True)
+              if live:
+                  sys.exit("surviving descendant; no further test")
+              bad |= rc != 0 or not complete
+          sys.exit(int(bad))
+          PY
