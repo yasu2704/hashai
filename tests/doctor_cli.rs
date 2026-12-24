@@ -207,18 +207,29 @@ fn ac9_fake_capability_version_auth_and_unknown_failures_map_to_machine_exit_cod
             &temp,
             &format!(
                 r#"case "${{1:-}}" in
-  --version) echo codex; exit 0 ;;
+  --version) printf '%s\n' 'codex 9.9.9'; exit 0 ;;
   login) [ "${{2:-}}" = --help ] && {{ echo status; exit 0; }}; [ "${{2:-}}" = status ] && exit 0 ;;
-  exec) if [ "${{2:-}}" = --help ]; then echo 'Usage: codex exec --ephemeral --ignore-user-config --ignore-rules --model --config project_doc_max_bytes=0 project_doc_fallback_filenames=[] --sandbox shell_tool browser_use computer_use apps --skip-git-repo-check --output-schema --output-last-message'; exit 0; fi; echo '{}' >&2; exit 1 ;;
+  exec) if [ "${{2:-}}" = --help ]; then echo 'Usage: codex exec --ephemeral --ignore-user-config --ignore-rules --model --config project_doc_max_bytes=0 project_doc_fallback_filenames=[] --sandbox shell_tool browser_use computer_use apps --skip-git-repo-check --output-schema --output-last-message'; exit 0; fi
+    cat >/dev/null
+    echo '{}' >&2; exit 1 ;;
 esac
 exit 1"#,
                 stderr
             ),
         );
-        command(&temp, &fake)
+        let expected = expected as i32;
+        let output = command(&temp, &fake)
             .args(["doctor", "--live", "--format", "json", "--shell", "bash"])
-            .assert()
-            .code(expected as i32);
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let check = |id: &str| checks.iter().find(|c| c["id"] == id).unwrap();
+        assert_eq!(check("codex.command")["status"], "PASS");
+        assert_eq!(check("codex.version")["status"], "PASS");
+        assert_eq!(check("live_probe")["status"], "FAIL");
+        assert_eq!(check("live_probe")["exit"], expected);
     }
 }
 
