@@ -50,9 +50,11 @@ def terminal_responses(data):
     """Compatibility helper for unit callers with one complete chunk."""
     return ProbeResponder().responses(data)
 
-def write_all(fd, data, responder=None, pending=None):
-    deadline = time.monotonic() + TEST_TIMEOUT
+def write_all(fd, data, responder=None, pending=None, deadline=None):
+    limit = deadline if deadline is not None else time.monotonic() + TEST_TIMEOUT
     while data:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError("Fish PTY write timed out")
         try:
             count = os.write(fd, data)
         except InterruptedError:
@@ -65,45 +67,47 @@ def write_all(fd, data, responder=None, pending=None):
                 if pending is not None: pending.extend(output)
                 sys.stdout.buffer.write(output); sys.stdout.buffer.flush()
                 if responder:
-                    for reply in responder.responses(output): write_all(fd, reply, pending=pending)
-            if time.monotonic() >= deadline:
+                    for reply in responder.responses(output): write_all(fd, reply, pending=pending, deadline=deadline)
+            if time.monotonic() >= limit:
                 raise RuntimeError(f"PTY did not become writable with {len(data)} bytes pending")
             if not writable:
                 continue
             continue
         data = data[count:]
 
-def wait_marker(fd, marker, responder, pending, progress):
-    tail = b""; deadline = time.monotonic() + TEST_TIMEOUT
-    while time.monotonic() < deadline:
+def wait_marker(fd, marker, responder, pending, progress, deadline=None):
+    limit = deadline if deadline is not None else time.monotonic() + TEST_TIMEOUT
+    tail = b""
+    while time.monotonic() < limit:
         if pending:
             data = bytes(pending); pending.clear()
             maybe_release_progress(fd, data, progress)
             seen, tail = marker_seen(tail, data, marker)
             if seen:
-                wait_until_quiet(fd, responder, pending, progress)
+                wait_until_quiet(fd, responder, pending, progress, deadline)
                 return
         if select.select([fd], [], [], .1)[0]:
             data = os.read(fd, 4096)
-            for reply in responder.responses(data): write_all(fd, reply)
+            for reply in responder.responses(data): write_all(fd, reply, deadline=deadline)
             sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
             maybe_release_progress(fd, data, progress)
             seen, tail = marker_seen(tail, data, marker)
             if seen:
-                wait_until_quiet(fd, responder, pending, progress)
+                wait_until_quiet(fd, responder, pending, progress, deadline)
                 return
     raise RuntimeError("Fish did not emit readiness marker")
 
-def wait_until_quiet(fd, responder, pending, progress):
+def wait_until_quiet(fd, responder, pending, progress, deadline=None):
     """Wait for the completed widget's repaint before sending the next key."""
     quiet_until = time.monotonic() + .1
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        timeout = max(0, quiet_until - time.monotonic())
+    limit = time.monotonic() + 2
+    if deadline is not None: limit = min(limit, deadline)
+    while time.monotonic() < limit:
+        timeout = max(0, min(quiet_until, limit) - time.monotonic())
         if not select.select([fd], [], [], timeout)[0]:
             return
         data = os.read(fd, 4096)
-        for reply in responder.responses(data): write_all(fd, reply, pending=pending)
+        for reply in responder.responses(data): write_all(fd, reply, pending=pending, deadline=deadline)
         sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
         maybe_release_progress(fd, data, progress)
         quiet_until = time.monotonic() + .1
@@ -136,20 +140,23 @@ def main():
     proc = subprocess.Popen([os.environ.get("HASHAI_FISH_BIN", "fish"), "--no-config", "--interactive"], stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_tty, close_fds=True)
     os.close(slave); os.set_blocking(master, False)
     try:
+        interruptible = os.environ.get("HASHAI_PROGRESS_CANCEL") == "1"
+        if interruptible and len(groups) != 3:
+            raise ValueError("interruptible Fish test needs setup, widget, and capture groups")
+        markers = (b"__HASHAI_FISH_SETUP_DONE__", b"__HASHAI_FISH_WIDGET_DONE__")
+        deadline = time.monotonic() + TEST_TIMEOUT if interruptible else None
         for index, group in enumerate(groups):
-            write_all(master, group, responder, pending)
-            if index + 1 < len(groups): wait_marker(master, b"__HASHAI_FISH_READY__", responder, pending, progress)
-        deadline=time.monotonic()+TEST_TIMEOUT
-        retry_capture = time.monotonic() + .5
+            write_all(master, group, responder, pending, deadline=deadline)
+            if index + 1 < len(groups):
+                marker = markers[index] if interruptible else b"__HASHAI_FISH_READY__"
+                wait_marker(master, marker, responder, pending, progress, deadline=deadline)
+        if deadline is None: deadline = time.monotonic() + TEST_TIMEOUT
         while proc.poll() is None:
             if time.monotonic()>deadline: raise RuntimeError("Fish did not exit")
-            if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1" and time.monotonic() >= retry_capture:
-                os.write(master, b"\x14")
-                retry_capture = time.monotonic() + .5
             if select.select([master], [], [], .1)[0]:
                 try:
                     data = os.read(master,4096)
-                    for reply in responder.responses(data): write_all(master, reply)
+                    for reply in responder.responses(data): write_all(master, reply, deadline=deadline if interruptible else None)
                     maybe_release_progress(master, data, progress)
                     sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
                 except OSError: pass

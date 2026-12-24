@@ -4,10 +4,11 @@ import os
 import pathlib
 import sys
 import unittest
-from unittest.mock import patch
+from contextlib import ExitStack
+from unittest.mock import Mock, mock_open, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from fish_pty import ProbeResponder, marker_seen, terminal_responses, write_all
+from fish_pty import ProbeResponder, main, marker_seen, terminal_responses, write_all
 
 class MarkerTests(unittest.TestCase):
     marker = b"__HASHAI_FISH_READY__"
@@ -67,3 +68,79 @@ class MarkerTests(unittest.TestCase):
     def test_terminal_replies_do_not_satisfy_marker(self):
         data = b"".join(terminal_responses(b"\x1b[c"))
         self.assertFalse(marker_seen(b"", data, self.marker)[0])
+
+class InterruptProtocolTests(unittest.TestCase):
+    """Exercise the driver's send/wait loop without scheduling a real shell."""
+
+    def drive(self, *, interruptible=True, return_marker=True):
+        trigger, capture = b"request\x18", b"\x14"
+        setup_done = b"__HASHAI_FISH_SETUP_DONE__"
+        done_chunks = [b"__HASHAI_FISH_WIDGET_", b"DONE__"]
+        generic = b"__HASHAI_FISH_READY__"
+        groups = [b"setup", trigger, capture] if interruptible else [b"setup" + trigger, capture]
+        pending, delivered, captures = [], [], []
+        clock = [0.0]
+
+        def now():
+            clock[0] += .01
+            return clock[0]
+
+        def write(_fd, data):
+            if data == groups[0]:
+                pending.append(generic + setup_done)
+            elif data == trigger:
+                # Both the echoed marker-generating command and stale setup are NOT a return.
+                pending.append(b"echo '__HASHAI_FISH_'WIDGET_DONE__" + generic + setup_done)
+                if return_marker:
+                    pending.extend(done_chunks)
+            elif data == capture:
+                captures.append((clock[0], tuple(delivered)))
+            return len(data)
+
+        def read(*_):
+            delivered.append(pending.pop(0))
+            return delivered[-1]
+
+        proc = Mock(pid=42)
+        # Keep the child open past the old retry interval after a successful capture.
+        proc.poll.side_effect = lambda: 0 if captures and clock[0] - captures[0][0] > .7 else None
+        proc.wait.return_value = 0
+        with ExitStack() as stack:
+            def stub(name, **kw):
+                return stack.enter_context(patch("fish_pty." + name, **kw))
+            stack.enter_context(patch.dict(os.environ, {"HASHAI_PROGRESS_CANCEL": "1" if interruptible else "0",
+                                                         "HASHAI_PROGRESS_RELEASE_FILE": ""}))
+            stub("open", new=mock_open(read_data=b"\0".join(groups)), create=True)
+            stub("sys.argv", new=["fish_pty.py", "fixture"])
+            stub("sys.stdout", new=Mock())
+            stub("TEST_TIMEOUT", new=2)
+            stub("time.monotonic", side_effect=now)
+            stub("pty.openpty", return_value=(10, 11))
+            stub("subprocess.Popen", return_value=proc)
+            for name in ("os.close", "os.set_blocking", "os.killpg", "wait_until_quiet"):
+                stub(name)
+            stub("os.write", side_effect=write)
+            stub("os.read", side_effect=read)
+            stub("select.select", side_effect=lambda *_: ([10] if pending else [], [], []))
+            try:
+                result = main()
+            except RuntimeError as error:
+                result = str(error)
+        return captures, result
+
+    def test_interrupt_waits_for_split_callback_return_and_captures_once(self):
+        captures, result = self.drive()
+        self.assertEqual(result, 0)
+        self.assertTrue(captures)
+        self.assertIn(b"DONE__", captures[0][1], "Ctrl-T was sent before the callback returned")
+        self.assertEqual(len(captures), 1)
+
+    def test_missing_callback_return_never_sends_capture(self):
+        captures, result = self.drive(return_marker=False)
+        self.assertEqual(captures, [])
+        self.assertEqual(result, "Fish did not emit readiness marker")
+
+    def test_noninterruptible_group_still_accepts_generic_ready(self):
+        captures, result = self.drive(interruptible=False, return_marker=False)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(captures), 1)
