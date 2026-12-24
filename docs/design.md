@@ -476,7 +476,8 @@ hashai doctor
 
 - Coreの単体テストではCodexプロセスを差し替え、正常、空出力、不正JSON、タイムアウト、キャンセルを検証する。
 - Bash、Zsh、Fishごとに入力バッファ取得・置換を統合テストする。
-- Linux/macOSとBash/Zsh/Fishを組み合わせた6環境のテストマトリクスを用意する。
+- 製品のテスト対象はLinuxとmacOSのそれぞれでBash・Zsh・Fishを組み合わせた6環境とする。
+- 当面、pushとPRのGitHub ActionsではUbuntuのBash・Zsh・Fish統合テストとqualityジョブだけを実行する。macOSはサポート対象のままだが、macOS固有の不具合はこのCIでは検出できない。
 - 空白、引用符、改行、日本語、絵文字を含む入力を検証する。
 - 危険なコマンドが自動実行されないことをテストする。
 - Gitリポジトリ内外の双方で動作を検証する。
