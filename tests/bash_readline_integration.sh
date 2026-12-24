@@ -115,7 +115,7 @@ EOF
         rm -f "$test_dir/progress-release"
     fi
     if [[ $mode == interruptible ]]; then
-        progress_env+=(HASHAI_PROGRESS_CANCEL=1 HASHAI_CODEX_BIN="$test_dir/cancel-codex" XDG_CONFIG_HOME="$test_dir/config")
+        progress_env+=(HASHAI_PROGRESS_CANCEL=1 HASHAI_CODEX_BIN="$test_dir/cancel-codex" XDG_CONFIG_HOME="$test_dir/config" TMPDIR="$test_dir/cancel-tmp")
         command_path=$real_bin
     fi
     if ! env "${progress_env[@]}" TERM=xterm-256color LANG=C.UTF-8 PATH="$command_path:$PATH" HASHAI_EXPECTED_SHELL=bash HASHAI_TEST_MODE="$mode" HASHAI_REQUEST_FILE="$request" HASHAI_KEYBINDING=ctrl-g \
@@ -191,9 +191,13 @@ grep -F 'generating…' "$test_dir/dispatch.log" >/dev/null
 
 # AC-6: literal Ctrl-C reaches the foreground worker exactly once; the prompt
 # survives and the original editor state is restored for the next binding.
+mkdir "$test_dir/cancel-tmp"
+rm -f "$test_dir/dispatch-result"
 readarray -t files < <(run_binding_dispatch "$artifact" interruptible '@@ dispatch 日本語 😀' 5 '@@ ')
 printf '%s\n%s\n' '@@ dispatch 日本語 😀' 5 >"$test_dir/expected-cancelled"
 assert_file_equals "$test_dir/expected-cancelled" "${files[1]}"
+# No command output or diagnostic files should survive an interrupted binding.
+rmdir "$test_dir/cancel-tmp"
 
 # A disabled artifact has no baked Ctrl-X binding. A direct production-widget
 # invocation is still inert due to its own enabled guard: no Core call and no

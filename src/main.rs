@@ -19,14 +19,17 @@ use hashai::{
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ProcessExitCode {
-    let _terminal_foreground = match TerminalForegroundGuard::from_environment() {
+    // Keep a Ctrl-C received during handoff latched for this one-shot command.
+    let cancel_handler_ready =
+        ctrlc::set_handler(|| CANCELLED.store(true, Ordering::SeqCst)).is_ok();
+    let _terminal_foreground = match TerminalForegroundGuard::from_environment(cancel_handler_ready)
+    {
         Ok(guard) => guard,
         Err(error) => {
             eprintln!("hashai: could not acquire terminal foreground: {error}");
             return ProcessExitCode::from(1);
         }
     };
-    let _ = ctrlc::set_handler(|| CANCELLED.store(true, Ordering::SeqCst));
     match run() {
         Ok(()) => ProcessExitCode::SUCCESS,
         Err(HashaiError::Diagnostic(exit_code)) => ProcessExitCode::from(exit_code as u8),
@@ -43,11 +46,14 @@ struct TerminalForegroundGuard {
 }
 
 impl TerminalForegroundGuard {
-    fn from_environment() -> std::io::Result<Option<Self>> {
+    fn from_environment(cancel_handler_ready: bool) -> std::io::Result<Option<Self>> {
         if std::env::var_os("HASHAI_BASH_FOREGROUND_HANDOFF").as_deref()
             != Some(std::ffi::OsStr::new("1"))
         {
             return Ok(None);
+        }
+        if !cancel_handler_ready {
+            return Err(std::io::Error::other("Ctrl-C handler unavailable"));
         }
         let terminal_fd = libc::STDIN_FILENO;
         let original_group = unsafe { libc::tcgetpgrp(terminal_fd) };
@@ -186,7 +192,6 @@ fn run_generate(args: hashai::cli::GenerateArgs) -> Result<(), HashaiError> {
         extra_instructions: config.prompt.extra_instructions,
     });
 
-    CANCELLED.store(false, Ordering::SeqCst);
     let generation = CodexRunner::new().run(
         RunRequest {
             executable: codex_executable(),
