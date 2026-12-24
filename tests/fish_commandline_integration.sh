@@ -66,7 +66,42 @@ mkdir "$d/bin"
 command -v pgrep >/dev/null
 write_shell_contract_fake "$d/bin" fish
 printf '%s\n' '#!/usr/bin/env bash' "printf '%s' \$'# first natural language\\n日本語 😀 second line' >\"\$1\"" >"$d/editor"; chmod +x "$d/editor"
-run() { local mode=$1; local b=$2; local c=$3; local map=${4:-default}; local trigger=${5:-'# '}; local artifact=${6:-$a}; local setup_binding=; local mode_setup= length moves=; local -a progress_env=(); [[ ${7:-} == disabled ]] || setup_binding="bind -M $map \\cx __hashai_fish_replace_buffer"; [[ $map == insert ]] && mode_setup=$'fish_vi_key_bindings\nset -g fish_bind_mode insert'; length=$("$HASHAI_FISH_BIN" -c 'string length -- "$argv[1]"' -- "$b"); while (( length > c )); do moves+=$'\e[D'; ((length--)); done; : >"$d/request"; : >"$d/worker-trace"; : >"$d/worker-active-status"; : >"$d/worker-int-status"; : >"$d/worker-exit-status"; : >"$d/worker-state-leaks"; if [[ $mode == blocking || $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_RELEASE_FILE="$d/progress-release"); rm -f "$d/progress-release"; fi; if [[ $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_CANCEL=1 HASHAI_SIGNAL_FILE="$d/signal-relay"); : >"$d/signal-relay"; fi; cat >"$d/cmd" <<EOF
+# The diagnostic records only a nonempty, already-captured Fish job table.
+# Sample before Fish exits. Missing procfs rows are unknown, not proof of death.
+_f53_seq=0
+export F53_OBS=${F53_OBS:-"$d/f53-observations"}
+cat >"$d/f53-observe.py" <<'F53_PY'
+import pathlib, re, sys, time
+
+directory, seq, line, mode, keymap, artifact = sys.argv[1:]
+root = pathlib.Path(directory)
+assert re.fullmatch(r"[1-9]\d*", seq) and re.fullmatch(r"[1-9]\d*", line)
+assert re.fullmatch(r"success|review|dangerous|multiline|noauto|blocking|interruptible|failure|timeout|cancel|empty|malformed|status-[1-9]", mode)
+assert keymap in ("default", "insert")
+variants = {"hashai.fish": "normal", **{"hashai." + x + "-mutated.fish": x for x in ("unsupported", "dispatch", "success", "failure", "cleanup")}}
+variant = variants[pathlib.Path(artifact).name]
+pairs = (root / "worker-trace").read_text().splitlines()
+match = re.fullmatch(r"([1-9]\d*)\s+([1-9]\d*)\s*", pairs[0]) if pairs else None
+wp, wg = match.groups() if match else ("unknown", "unknown")
+jobs = (root / "jobs").read_text().split()
+assert jobs and all(re.fullmatch(r"[1-9]\d*", p) for p in jobs)
+for n in (1, 2):
+    for pid in jobs:
+        stamp = time.monotonic_ns()
+        ppid = pgid = state = start = "unknown"
+        try:
+            entry = pathlib.Path("/proc", pid, "stat").read_bytes()
+            fields = entry.rsplit(b") ", 1)[1].split()
+            st, pp, pg, born = fields[0].decode("ascii"), fields[1], fields[2], fields[19]
+            if entry.split(b" ", 1)[0] == pid.encode() and re.fullmatch("[A-Za-z]", st) and all(x.isdigit() for x in (pp, pg, born)):
+                ppid, pgid, state, start = pp.decode(), pg.decode(), st, born.decode()
+        except (OSError, UnicodeError, IndexError):
+            pass
+        pm = "unknown" if wp == "unknown" else ("yes" if pid == wp else "no")
+        gm = "unknown" if "unknown" in (wg, pgid) else ("yes" if pgid == wg else "no")
+        print("f53", seq, line, mode, keymap, variant, n, stamp, pid, ppid, pgid, state, start, wp, wg, pm, gm)
+F53_PY
+run() { _f53_seq=$((_f53_seq + 1)); local mode=$1; local b=$2; local c=$3; local map=${4:-default}; local trigger=${5:-'# '}; local artifact=${6:-$a}; local setup_binding=; local mode_setup= length moves=; local -a progress_env=(); [[ ${7:-} == disabled ]] || setup_binding="bind -M $map \\cx __hashai_fish_replace_buffer"; [[ $map == insert ]] && mode_setup=$'fish_vi_key_bindings\nset -g fish_bind_mode insert'; length=$("$HASHAI_FISH_BIN" -c 'string length -- "$argv[1]"' -- "$b"); while (( length > c )); do moves+=$'\e[D'; ((length--)); done; : >"$d/request"; : >"$d/worker-trace"; : >"$d/worker-active-status"; : >"$d/worker-int-status"; : >"$d/worker-exit-status"; : >"$d/worker-state-leaks"; if [[ $mode == blocking || $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_RELEASE_FILE="$d/progress-release"); rm -f "$d/progress-release"; fi; if [[ $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_CANCEL=1 HASHAI_SIGNAL_FILE="$d/signal-relay"); : >"$d/signal-relay"; fi; cat >"$d/cmd" <<EOF
 $mode_setup
 $setup_binding
 source '$artifact'
@@ -77,7 +112,7 @@ functions -c __hashai_fish_replace_buffer __hashai_fish_real
 function __hashai_fish_replace_buffer; set -l raw (commandline --current-buffer | string collect -N); string match -rq '^(?<exposed>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$exposed" >'$d/exposed'; __hashai_fish_real; echo '__HASHAI_FISH_'READY__ >&2; end
 # Ctrl-T is a subsequent readline operation. It captures the buffer and worker
 # state, then exits the PTY; the Bash assertions below verify cleanup.
-function __fish_capture; set -q __hashai_fish_worker_active; echo \$status >'$d/worker-active-status'; functions -q __hashai_fish_worker_int; echo \$status >'$d/worker-int-status'; functions -q __hashai_fish_worker_exit; echo \$status >'$d/worker-exit-status'; for worker_state in __hashai_fish_worker_active __hashai_fish_worker_status __hashai_fish_worker_pid __hashai_fish_int_relayed __hashai_fish_stdout_file __hashai_fish_stderr_file __hashai_fish_progress_cr __hashai_fish_progress_el; set -q \$worker_state; and echo \$worker_state; end >'$d/worker-state-leaks'; jobs -p >'$d/jobs'; set -l raw (commandline | string collect -N); string match -rq '^(?<captured>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$captured" >'$d/buffer'; commandline --cursor >'$d/cursor'; commandline -r exit; commandline -f execute; end
+function __fish_capture; set -q __hashai_fish_worker_active; echo \$status >'$d/worker-active-status'; functions -q __hashai_fish_worker_int; echo \$status >'$d/worker-int-status'; functions -q __hashai_fish_worker_exit; echo \$status >'$d/worker-exit-status'; for worker_state in __hashai_fish_worker_active __hashai_fish_worker_status __hashai_fish_worker_pid __hashai_fish_int_relayed __hashai_fish_stdout_file __hashai_fish_stderr_file __hashai_fish_progress_cr __hashai_fish_progress_el; set -q \$worker_state; and echo \$worker_state; end >'$d/worker-state-leaks'; jobs -p >'$d/jobs'; if test -s '$d/jobs'; command python3 '$d/f53-observe.py' '$d' '$_f53_seq' '${BASH_LINENO[0]}' '$mode' '$map' '$artifact' >>'$F53_OBS' 2>/dev/null; or printf '%s\\n' f53_observation_incomplete >>'$F53_OBS'; end; set -l raw (commandline | string collect -N); string match -rq '^(?<captured>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$captured" >'$d/buffer'; commandline --cursor >'$d/cursor'; commandline -r exit; commandline -f execute; end
 bind \\ct __fish_capture
 bind -M insert \\ct __fish_capture
 function __fish_edit_buffer; edit_command_buffer; echo '__HASHAI_FISH_'READY__ >&2; end
