@@ -66,6 +66,33 @@ mkdir "$d/bin"
 command -v pgrep >/dev/null
 write_shell_contract_fake "$d/bin" fish
 printf '%s\n' '#!/usr/bin/env bash' "printf '%s' \$'# first natural language\\n日本語 😀 second line' >\"\$1\"" >"$d/editor"; chmod +x "$d/editor"
+# Called by Ctrl-T only after it has already saved a nonempty jobs list.
+# Sample process state before Fish exits; a missing ps row is inconclusive.
+cat >"$d/observe-job" <<'TRACE'
+dir=$1
+worker=unknown worker_group=unknown
+if read -r w g <"$dir/worker-trace" && [[ $w =~ ^[0-9]+$ && $g =~ ^[0-9]+$ ]]; then
+    worker=$w worker_group=$g
+fi
+while read -r pid; do
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+    group=unknown state=unknown pid_match=unknown group_match=unknown
+    if [[ $worker != unknown ]]; then
+        if [[ $pid == "$worker" ]]; then pid_match=yes; else pid_match=no; fi
+    fi
+    if row=$(LC_ALL=C ps -p "$pid" -o pid= -o pgid= -o stat= 2>/dev/null); then
+        read -r observed pgid stat _ <<<"$row"
+        if [[ $observed == "$pid" && $pgid =~ ^[0-9]+$ && $stat =~ ^[A-Z] ]]; then
+            group=$pgid state=${stat:0:1}
+            if [[ $worker_group != unknown ]]; then
+                if [[ $group == "$worker_group" ]]; then group_match=yes; else group_match=no; fi
+            fi
+        fi
+    fi
+    printf 'fish_job_state pid=%s pgid=%s state=%s worker_pid=%s worker_pgid=%s pid_match=%s pgid_match=%s\n' \
+        "$pid" "$group" "$state" "$worker" "$worker_group" "$pid_match" "$group_match"
+done <"$dir/jobs"
+TRACE
 run() { local mode=$1; local b=$2; local c=$3; local map=${4:-default}; local trigger=${5:-'# '}; local artifact=${6:-$a}; local setup_binding=; local mode_setup= length moves=; local -a progress_env=(); [[ ${7:-} == disabled ]] || setup_binding="bind -M $map \\cx __hashai_fish_replace_buffer"; [[ $map == insert ]] && mode_setup=$'fish_vi_key_bindings\nset -g fish_bind_mode insert'; length=$("$HASHAI_FISH_BIN" -c 'string length -- "$argv[1]"' -- "$b"); while (( length > c )); do moves+=$'\e[D'; ((length--)); done; : >"$d/request"; : >"$d/worker-trace"; : >"$d/worker-active-status"; : >"$d/worker-int-status"; : >"$d/worker-exit-status"; : >"$d/worker-state-leaks"; if [[ $mode == blocking || $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_RELEASE_FILE="$d/progress-release"); rm -f "$d/progress-release"; fi; if [[ $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_CANCEL=1 HASHAI_SIGNAL_FILE="$d/signal-relay"); : >"$d/signal-relay"; fi; cat >"$d/cmd" <<EOF
 $mode_setup
 $setup_binding
@@ -77,7 +104,7 @@ functions -c __hashai_fish_replace_buffer __hashai_fish_real
 function __hashai_fish_replace_buffer; set -l raw (commandline --current-buffer | string collect -N); string match -rq '^(?<exposed>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$exposed" >'$d/exposed'; __hashai_fish_real; echo '__HASHAI_FISH_'READY__ >&2; end
 # Ctrl-T is a subsequent readline operation. It captures the buffer and worker
 # state, then exits the PTY; the Bash assertions below verify cleanup.
-function __fish_capture; set -q __hashai_fish_worker_active; echo \$status >'$d/worker-active-status'; functions -q __hashai_fish_worker_int; echo \$status >'$d/worker-int-status'; functions -q __hashai_fish_worker_exit; echo \$status >'$d/worker-exit-status'; for worker_state in __hashai_fish_worker_active __hashai_fish_worker_status __hashai_fish_worker_pid __hashai_fish_int_relayed __hashai_fish_stdout_file __hashai_fish_stderr_file __hashai_fish_progress_cr __hashai_fish_progress_el; set -q \$worker_state; and echo \$worker_state; end >'$d/worker-state-leaks'; jobs -p >'$d/jobs'; set -l raw (commandline | string collect -N); string match -rq '^(?<captured>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$captured" >'$d/buffer'; commandline --cursor >'$d/cursor'; commandline -r exit; commandline -f execute; end
+function __fish_capture; set -q __hashai_fish_worker_active; echo \$status >'$d/worker-active-status'; functions -q __hashai_fish_worker_int; echo \$status >'$d/worker-int-status'; functions -q __hashai_fish_worker_exit; echo \$status >'$d/worker-exit-status'; for worker_state in __hashai_fish_worker_active __hashai_fish_worker_status __hashai_fish_worker_pid __hashai_fish_int_relayed __hashai_fish_stdout_file __hashai_fish_stderr_file __hashai_fish_progress_cr __hashai_fish_progress_el; set -q \$worker_state; and echo \$worker_state; end >'$d/worker-state-leaks'; jobs -p >'$d/jobs'; if test -s '$d/jobs'; command bash '$d/observe-job' '$d' >'$d/job-state' 2>/dev/null; end; set -l raw (commandline | string collect -N); string match -rq '^(?<captured>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$captured" >'$d/buffer'; commandline --cursor >'$d/cursor'; commandline -r exit; commandline -f execute; end
 bind \\ct __fish_capture
 bind -M insert \\ct __fish_capture
 function __fish_edit_buffer; edit_command_buffer; echo '__HASHAI_FISH_'READY__ >&2; end
@@ -85,12 +112,17 @@ bind \\cy __fish_edit_buffer
 echo '__HASHAI_FISH_'READY__
 EOF
 if [[ $b == __NORMALIZED_MULTILINE__ ]]; then printf '\031\0\030\0\024' >>"$d/cmd"; else printf '%s%s\030\0\024' "$b" "$moves" >>"$d/cmd"; fi
-: >"$d/jobs"
+: >"$d/jobs"; : >"$d/job-state"
 if ! (cd "$d" && env ${progress_env[@]+"${progress_env[@]}"} TERM=xterm-256color LANG=C.UTF-8 TMPDIR="$d/tmp" PATH="$d/bin:$PATH" HASHAI_EXPECTED_SHELL=fish HASHAI_TEST_MODE="$mode" HASHAI_REQUEST_FILE="$d/request" HASHAI_WORKER_TRACE_FILE="$d/worker-trace" HASHAI_TRIGGER="$trigger" HASHAI_KEYBINDING=ctrl-g HASHAI_AUTOEXEC_MARKER="$d/auto" VISUAL="$d/editor" EDITOR="$d/editor" HASHAI_FISH_BIN="$HASHAI_FISH_BIN" python3 "$fish_pty" "$d/cmd") >"$d/log"; then
     cat "$d/log" >&2
     return 1
 fi
-if [[ -s $d/jobs ]]; then printf 'Fish job entry remains after widget return: %s\n' "$(tr '\n' ' ' <"$d/jobs")" >&2; return 1; fi
+if [[ -s $d/jobs ]]; then
+    printf 'Fish job entry remains after widget return: %s\n' "$(tr '\n' ' ' <"$d/jobs")" >&2
+    printf 'fish_job_case line=%s mode=%s map=%s\n' "${BASH_LINENO[0]}" "$mode" "$map" >&2
+    if [[ -r $d/job-state ]]; then cat "$d/job-state" >&2 || :; fi
+    return 1
+fi
 test -s "$d/worker-active-status" && test -s "$d/worker-int-status" && test -s "$d/worker-exit-status" || { printf 'Fish post-widget state capture did not complete\n' >&2; return 1; }
 test "$(cat "$d/worker-active-status")" -eq 1 || { printf 'Fish worker-active guard remained set after widget return\n' >&2; return 1; }
 test "$(cat "$d/worker-int-status")" -eq 1 || { printf 'Fish worker INT handler remained after widget return\n' >&2; return 1; }
