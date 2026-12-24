@@ -3,7 +3,7 @@ name: quality
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'fix/*', 'ci/*']
 
 jobs:
   bash-readline:

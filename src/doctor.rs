@@ -380,7 +380,7 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
         Probe::Ok(_) if *shell == Shell::Fish && config.trigger_enabled => pass(
             "configured keybinding was unbound or Hashai-owned before loading and is Hashai-owned after loading",
         ),
-        Probe::Ok(output) => keymap_result(&output, config.trigger_enabled),
+        Probe::Ok(output) => keymap_result(&output, config.trigger_enabled, *shell == Shell::Bash),
         Probe::Cancelled => fail(7, "keybinding inspection cancelled"),
         Probe::Missing | Probe::Failed(_) => warn("keybinding inspection could not run"),
     }
@@ -388,14 +388,84 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
 
 fn keymap_harness_script(shell: &Shell) -> String {
     match shell {
-        Shell::Bash => r#"classify() { case "$1" in *'__hashai_bash_replace_line'*) printf owner;; '') printf unbound;; *) printf foreign;; esac; }
-mapping() { { bind -S 2>/dev/null; bind -X 2>/dev/null; } | grep -F -- "\"$2\\000\""; }
-pre=$(mapping "$1" "$2")
-printf 'HASHAI_PRE:%s\n' "$(classify "$pre")"
+        Shell::Bash => r#"classify() {
+    # The first line identifies the active map; two matching rows are
+    # contradictory observations, not evidence of an unowned binding.
+    case "$1" in
+        *$'\n'*$'\n'*) return 1;;
+        *$'\n'foreign:*) printf foreign;;
+        *$'\n'owner:*) printf owner;;
+        *$'\n'default:*) printf default;;
+        *) printf unbound;;
+    esac
+}
+mapping() {
+    local bare="\"$2\"" legacy="\"$2\\000\"" row rhs map="" settings functions macros commands
+    # The command substitution confines this to the inspection, not startup.
+    shopt -u nocasematch
+    # A failed listing can contain partial rows: require all queries to finish.
+    settings=$(bind -v 2>/dev/null) || return 1
+    functions=$(bind -p 2>/dev/null) || return 1
+    macros=$(bind -s 2>/dev/null) || return 1
+    commands=$(bind -X 2>/dev/null) || return 1
+    while IFS= read -r row; do
+        case "$row" in
+            'set keymap '*)
+                [ -z "$map" ] || return 1
+                map=${row#'set keymap '}
+                [ -n "$map" ] || return 1
+                ;;
+        esac
+    done <<< "$settings"
+    [ -n "$map" ] || return 1
+    printf 'map:%s\n' "$map"
+    while IFS= read -r row; do
+        case "$row" in
+            "$legacy: "*) rhs=${row#"$legacy: "};;
+            "$bare: "*) rhs=${row#"$bare: "};;
+            "$legacy"*|"$bare"*) return 1;;
+            *) continue;;
+        esac
+        # Only the observed default for this map and exact key is safe.
+        # A matching function does not prove how it got assigned.
+        case "$map:$2:$rhs" in
+            'emacs:\C-g:abort'|'emacs-meta:\C-g:abort'|'emacs-ctlx:\C-g:abort'|'vi:\C-g:abort'|\
+            'emacs-ctlx:\C-x:exchange-point-and-mark'|'vi-insert:\C-g:self-insert'|'vi-insert:\C-x:self-insert')
+                printf 'default:%s\n' "$row";;
+            *) printf 'foreign:%s\n' "$row";;
+        esac
+    done <<< "$functions"
+    # -s emits inputrc syntax, not the human-readable -S report.
+    while IFS= read -r row; do
+        case "$row" in
+            "$legacy: "*|"$bare: "*) printf 'foreign:%s\n' "$row";;
+        esac
+    done <<< "$macros"
+    while IFS= read -r row; do
+        # Bash 5.2 uses a colon and the prefix-key NUL sentinel; Bash 5.3
+        # can use a space and the bare key. Match the whole quoted key.
+        case "$row" in
+            "$legacy: "*) rhs=${row#"$legacy: "};;
+            "$bare: "*) rhs=${row#"$bare: "};;
+            "$bare "*) rhs=${row#"$bare "};;
+            *) continue;;
+        esac
+        if [ "$rhs" = '"__hashai_bash_replace_line"' ]; then
+            printf 'owner:%s\n' "$row"
+        else
+            printf 'foreign:%s\n' "$row"
+        fi
+    done <<< "$commands"
+}
+pre=$(mapping "$1" "$2") || exit 1
+pre_state=$(classify "$pre") || exit 1
+printf 'HASHAI_PRE:%s\n' "$pre_state"
 source "$1"
-post=$(mapping "$1" "$2")
-printf 'HASHAI_POST:%s\n' "$(classify "$post")"
-[[ $pre == "$post" ]] && printf 'HASHAI_UNCHANGED:yes\n' || printf 'HASHAI_UNCHANGED:no\n'"#.to_owned(),
+post=$(mapping "$1" "$2") || exit 1
+post_state=$(classify "$post") || exit 1
+[ "${pre%%$'\n'*}" = "${post%%$'\n'*}" ] || exit 1
+printf 'HASHAI_POST:%s\n' "$post_state"
+[ "$pre" = "$post" ] && printf 'HASHAI_UNCHANGED:yes\n' || printf 'HASHAI_UNCHANGED:no\n'"#.to_owned(),
         Shell::Zsh => r#"classify() { case "$1" in *'__hashai_zsh_replace_buffer'*) print -r -- owner;; *undefined-key*|'') print -r -- unbound;; *) print -r -- foreign;; esac; }
 pre_emacs=$(bindkey -M emacs "$2")
 pre_viins=$(bindkey -M viins "$2")
@@ -432,7 +502,7 @@ test "$post_default" = owner; and test "$post_insert" = owner"#.to_owned(),
     }
 }
 
-fn keymap_result(output: &str, enabled: bool) -> Check {
+fn keymap_result(output: &str, enabled: bool, bash: bool) -> Check {
     let pre = output
         .lines()
         .find_map(|line| line.strip_prefix("HASHAI_PRE:"));
@@ -465,11 +535,16 @@ fn keymap_result(output: &str, enabled: bool) -> Check {
     }
     if pre
         .split(',')
-        .any(|state| !matches!(state, "unbound" | "owner"))
+        .any(|state| !(matches!(state, "unbound" | "owner") || bash && state == "default"))
     {
         return warn("keybinding pre-source inspection was inconclusive");
     }
     if post.split(',').all(|state| state == "owner") {
+        if bash && pre == "default" {
+            return pass(
+                "configured keybinding matched the default Readline function before loading and is Hashai-owned after loading",
+            );
+        }
         pass(
             "configured keybinding was unbound or Hashai-owned before loading and is Hashai-owned after loading",
         )
@@ -900,7 +975,8 @@ mod tests {
         assert_eq!(
             keymap_result(
                 "HASHAI_PRE:unbound,owner\nHASHAI_POST:owner,owner\nHASHAI_UNCHANGED:no\n",
-                true
+                true,
+                false,
             )
             .status,
             Status::Pass
@@ -908,7 +984,8 @@ mod tests {
         assert_eq!(
             keymap_result(
                 "HASHAI_PRE:foreign,unbound\nHASHAI_POST:owner,owner\nHASHAI_UNCHANGED:no\n",
-                true
+                true,
+                false,
             )
             .status,
             Status::Warn
@@ -916,7 +993,8 @@ mod tests {
         assert_eq!(
             keymap_result(
                 "HASHAI_PRE:unbound\nHASHAI_POST:unbound\nHASHAI_UNCHANGED:yes\n",
-                false
+                false,
+                false,
             )
             .status,
             Status::Pass
@@ -924,7 +1002,8 @@ mod tests {
         assert_eq!(
             keymap_result(
                 "HASHAI_PRE:unbound\nHASHAI_POST:owner\nHASHAI_UNCHANGED:no\n",
-                false
+                false,
+                false,
             )
             .status,
             Status::Warn
@@ -932,7 +1011,8 @@ mod tests {
         assert_eq!(
             keymap_result(
                 "HASHAI_PRE:foreign\nHASHAI_POST:foreign\nHASHAI_UNCHANGED:yes\n",
-                false
+                false,
+                false,
             )
             .status,
             Status::Pass
@@ -942,7 +1022,11 @@ mod tests {
     #[test]
     fn keymap_harnesses_query_every_required_map_before_sourcing() {
         let bash = keymap_harness_script(&Shell::Bash);
-        assert!(bash.contains("bind -S") && bash.contains("bind -X"));
+        assert!(
+            ["bind -v", "bind -p", "bind -s", "bind -X"]
+                .into_iter()
+                .all(|query| bash.contains(query))
+        );
         assert!(bash.find("pre=").unwrap() < bash.find("source").unwrap());
         let zsh = keymap_harness_script(&Shell::Zsh);
         assert!(zsh.contains("-M emacs") && zsh.contains("-M viins"));
@@ -952,6 +1036,476 @@ mod tests {
         assert!(fish.contains("source $__fish_config_dir/conf.d/hashai.fish"));
         assert!(fish.find("emit fish_prompt").unwrap() < fish.find("pre_default").unwrap());
         assert!(!fish.contains("source $argv[1]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_keymap_probe_matches_exact_shell_command_records() {
+        let setup = r#"shopt -s nocasematch
+phase=pre
+source() { phase=post; }
+bind() {
+    case "$1:$phase" in
+        -v:*) printf '%s\n' 'set keymap emacs';;
+        -p:*) :;;
+        -s:*) printf '%s\n' "$MACROS";;
+        -X:pre) printf '%s\n' "$PRE_X";;
+        -X:post) printf '%s\n' "$POST_X";;
+        *) return 2;;
+    esac
+}"#;
+        let script = format!(
+            "{setup}\n{}\nshopt -q nocasematch",
+            keymap_harness_script(&Shell::Bash)
+        );
+        let legacy = r#""\C-x\000": "__hashai_bash_replace_line""#;
+        let current = r#""\C-x" "__hashai_bash_replace_line""#;
+        let cases = [
+            (
+                "legacy",
+                r"\C-x",
+                "",
+                legacy,
+                "",
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "current",
+                r"\C-x",
+                "",
+                current,
+                "",
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "legacy Ctrl-G",
+                r"\C-g",
+                "",
+                r#""\C-g": "__hashai_bash_replace_line""#,
+                "",
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "longer prefix sequence",
+                r"\C-x",
+                "",
+                r#""\C-x\C-r" "__hashai_bash_replace_line""#,
+                "",
+                true,
+                "unbound",
+                "unbound",
+                Status::Warn,
+            ),
+            (
+                "handler lookalike",
+                r"\C-x",
+                "",
+                r#""\C-x" "__hashai_bash_replace_line_extra""#,
+                "",
+                true,
+                "unbound",
+                "foreign",
+                Status::Warn,
+            ),
+            (
+                "case-sensitive handler name",
+                r"\C-x",
+                r#""\C-x" "__HASHAI_BASH_REPLACE_LINE""#,
+                current,
+                "",
+                true,
+                "foreign",
+                "owner",
+                Status::Warn,
+            ),
+            (
+                "foreign exact pre-binding",
+                r"\C-x",
+                r#""\C-x" "printf foreign""#,
+                current,
+                "",
+                true,
+                "foreign",
+                "owner",
+                Status::Warn,
+            ),
+            (
+                "macro text is not ownership",
+                r"\C-x",
+                "",
+                "",
+                legacy,
+                true,
+                "foreign",
+                "foreign",
+                Status::Warn,
+            ),
+            (
+                "legacy exact Ctrl-G macro",
+                r"\C-g",
+                "",
+                "",
+                r#""\C-g": "REVIEW_MARK""#,
+                true,
+                "foreign",
+                "foreign",
+                Status::Warn,
+            ),
+            (
+                "current exact Ctrl-X macro",
+                r"\C-x",
+                "",
+                "",
+                r#""\C-x": "REVIEW_MARK""#,
+                true,
+                "foreign",
+                "foreign",
+                Status::Warn,
+            ),
+            (
+                "longer macro sequence",
+                r"\C-x",
+                "",
+                current,
+                r#""\C-x\C-r": "REVIEW_MARK""#,
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "matching key text in a different macro value",
+                r"\C-x",
+                "",
+                current,
+                r#""\C-a": "\"\\C-x\\000\"""#,
+                true,
+                "unbound",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "disabled macro unchanged",
+                r"\C-x",
+                "",
+                "",
+                legacy,
+                false,
+                "foreign",
+                "foreign",
+                Status::Pass,
+            ),
+            (
+                "existing owner unchanged",
+                r"\C-x",
+                current,
+                current,
+                "",
+                true,
+                "owner",
+                "owner",
+                Status::Pass,
+            ),
+            (
+                "disabled owner is not safe",
+                r"\C-x",
+                current,
+                current,
+                "",
+                false,
+                "owner",
+                "owner",
+                Status::Warn,
+            ),
+        ];
+        for (name, key, pre_x, post_x, macros, enabled, pre, post, expected) in cases {
+            let output = Command::new("/bin/bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    &script,
+                    "probe",
+                    "fixture",
+                    key,
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("PRE_X", pre_x)
+                .env("POST_X", post_x)
+                .env("MACROS", macros)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}");
+            let output = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                output.contains(&format!("HASHAI_PRE:{pre}\n")),
+                "{name}: {output}"
+            );
+            assert!(
+                output.contains(&format!("HASHAI_POST:{post}\n")),
+                "{name}: {output}"
+            );
+            assert_eq!(
+                keymap_result(&output, enabled, true).status,
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_keymap_probe_distinguishes_defaults_functions_and_map_changes() {
+        use Status::{Pass, Warn};
+        let setup = r#"shopt -s nocasematch
+phase=pre
+source() { phase=post; }
+bind() {
+    case "$1:$phase" in
+        -v:pre) printf 'set keymap %s\n' "$PRE_MAP";;
+        -v:post) printf 'set keymap %s\n' "$POST_MAP";;
+        -p:pre) printf '%s\n' "$PRE_FN";;
+        -p:post) printf '%s\n' "$POST_FN";;
+        -X:pre) printf '%s\n' "$PRE_X";;
+        -X:post) printf '%s\n' "$POST_X";;
+        -s:pre) :;;
+        -s:post) printf '%s\n' "$POST_MACRO";;
+        *) return 2;;
+    esac
+}"#;
+        let script = format!("{setup}\n{}", keymap_harness_script(&Shell::Bash));
+        let g = r"\C-g";
+        let x = r"\C-x";
+        let e = "emacs";
+        let (vg, vx) = ("vi-insert", "emacs-ctlx");
+        let abort = r#""\C-g": abort"#;
+        let forward = r#""\C-g": forward-word"#;
+        let sentinel = r#""\C-x\000": forward-word"#;
+        let self_insert = r#""\C-g": self-insert"#;
+        let exchange = r#""\C-x": exchange-point-and-mark"#;
+        let longer = r#""\C-x\C-r": forward-word"#;
+        let owner_g = r#""\C-g": "__hashai_bash_replace_line""#;
+        let owner_x = r#""\C-x" "__hashai_bash_replace_line""#;
+        let ag = (g, e, e);
+        let ax = (x, e, e);
+        let go = ("", owner_g);
+        let xo = ("", owner_x);
+        let unowned = ("", "");
+        // Map, key and value all matter; case comparison remains exact even
+        // when the interactive startup configured nocasematch.
+        let cases = [
+            ("default", ag, (abort, ""), go, true, Some(Pass)),
+            ("custom function", ag, (forward, ""), go, true, Some(Warn)),
+            ("legacy sentinel", ax, (sentinel, ""), xo, true, Some(Warn)),
+            (
+                "abort on Ctrl-X",
+                ax,
+                (r#""\C-x": abort"#, ""),
+                xo,
+                true,
+                Some(Warn),
+            ),
+            (
+                "abort in vi-insert",
+                (g, vg, vg),
+                (abort, ""),
+                go,
+                true,
+                Some(Warn),
+            ),
+            (
+                "vi-insert default",
+                (g, vg, vg),
+                (self_insert, ""),
+                go,
+                true,
+                Some(Pass),
+            ),
+            (
+                "emacs-ctlx default",
+                (x, vx, vx),
+                (exchange, ""),
+                xo,
+                true,
+                Some(Pass),
+            ),
+            ("longer key", ax, (longer, ""), xo, true, Some(Pass)),
+            (
+                "function case",
+                ag,
+                (r#""\C-g": ABORT"#, ""),
+                go,
+                true,
+                Some(Warn),
+            ),
+            (
+                "post owner absent",
+                ag,
+                (abort, abort),
+                unowned,
+                true,
+                Some(Warn),
+            ),
+            ("contradictory post", ag, (abort, abort), go, true, None),
+            ("contradictory macro", ag, (abort, ""), go, true, None),
+            ("map change", (g, e, "vi"), (abort, ""), go, true, None),
+            (
+                "disabled default",
+                ag,
+                (abort, abort),
+                unowned,
+                false,
+                Some(Pass),
+            ),
+            (
+                "disabled removed default",
+                ag,
+                (abort, ""),
+                unowned,
+                false,
+                Some(Warn),
+            ),
+            (
+                "disabled case change",
+                ag,
+                (forward, r#""\C-g": FORWARD-WORD"#),
+                unowned,
+                false,
+                Some(Warn),
+            ),
+            (
+                "disabled owner",
+                ag,
+                unowned,
+                (owner_g, owner_g),
+                false,
+                Some(Warn),
+            ),
+        ];
+        for (
+            name,
+            (key, pre_map, post_map),
+            (pre_fn, post_fn),
+            (pre_x, post_x),
+            enabled,
+            expected,
+        ) in cases
+        {
+            let post_macro = if name == "contradictory macro" {
+                r#""\C-g": "REVIEW_MARK""#
+            } else {
+                ""
+            };
+            let output = Command::new("/bin/bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    &script,
+                    "probe",
+                    "fixture",
+                    key,
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("PRE_MAP", pre_map)
+                .env("POST_MAP", post_map)
+                .env("PRE_FN", pre_fn)
+                .env("POST_FN", post_fn)
+                .env("PRE_X", pre_x)
+                .env("POST_X", post_x)
+                .env("POST_MACRO", post_macro)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            match expected {
+                Some(expected) => {
+                    assert!(output.status.success(), "{name}: {stdout}");
+                    let result = keymap_result(&stdout, enabled, true);
+                    assert_eq!(result.status, expected, "{name}: {stdout}");
+                    if name == "default" {
+                        assert!(result.message.contains("default Readline function"));
+                    }
+                }
+                None => {
+                    assert_eq!(output.status.code(), Some(1), "{name}: {stdout}");
+                    assert!(!stdout.contains("HASHAI_POST:"), "{name}: {stdout}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_keymap_probe_rejects_failed_listings_even_with_partial_rows() {
+        let setup = r#"phase=pre
+source() { phase=post; printf '%s\n' FIXTURE_SOURCE_CALLED; }
+bind() {
+    if [[ $1 == "$FAILED_QUERY" && $phase == "$FAILED_PHASE" ]]; then
+        printf '%s\n' "$PARTIAL"
+        return 1
+    fi
+    case "$1:$phase" in
+        -X:post) printf '%s\n' '"\C-x" "__hashai_bash_replace_line"';;
+        -v:*) printf '%s\n' 'set keymap emacs';;
+        -p:*|-s:*|-X:pre) :;;
+        *) return 2;;
+    esac
+}"#;
+        let script = format!("{setup}\n{}", keymap_harness_script(&Shell::Bash));
+        for phase in ["pre", "post"] {
+            for query in ["-v", "-p", "-s", "-X"] {
+                for (label, partial) in [
+                    ("empty", ""),
+                    ("legacy", r#""\C-x\000": "__hashai_bash_replace_line""#),
+                    ("modern", r#""\C-x" "__hashai_bash_replace_line""#),
+                ] {
+                    let output = Command::new("/bin/bash")
+                        .args([
+                            "--noprofile",
+                            "--norc",
+                            "-c",
+                            &script,
+                            "probe",
+                            "fixture",
+                            r"\C-x",
+                        ])
+                        .env_clear()
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("FAILED_PHASE", phase)
+                        .env("FAILED_QUERY", query)
+                        .env("PARTIAL", partial)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    assert_eq!(output.status.code(), Some(1), "{phase} {query} {label}");
+                    assert!(
+                        !stdout.contains("HASHAI_POST:") && !stdout.contains("HASHAI_UNCHANGED:"),
+                        "{phase} {query} {label}"
+                    );
+                    assert_eq!(
+                        stdout.contains("HASHAI_PRE:"),
+                        phase == "post",
+                        "{phase} {query} {label}"
+                    );
+                    assert_eq!(
+                        stdout.contains("FIXTURE_SOURCE_CALLED"),
+                        phase == "post",
+                        "{phase} {query} {label}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
