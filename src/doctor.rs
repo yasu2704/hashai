@@ -376,7 +376,12 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
         Shell::Fish => vec!["-ic", &script, &artifact, key],
         Shell::Auto => unreachable!(),
     };
-    match bounded_interactive(&shell_executable(shell), &args, cancelled) {
+    match bounded_interactive(
+        &shell_executable(shell),
+        &args,
+        cancelled,
+        *shell == Shell::Fish,
+    ) {
         Probe::Ok(_) if *shell == Shell::Fish && config.trigger_enabled => pass(
             "configured keybinding was unbound or Hashai-owned before loading and is Hashai-owned after loading",
         ),
@@ -625,9 +630,38 @@ fn codex_executable() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool) -> Probe {
+fn bounded_interactive(
+    program: &PathBuf,
+    args: &[&str],
+    cancelled: &AtomicBool,
+    trace_fish: bool,
+) -> Probe {
+    let observe = |reason: &str, probe: Probe| {
+        if trace_fish {
+            use std::io::Write;
+            let mut post = match &probe {
+                Probe::Ok(output) | Probe::Failed(output) => Some(output),
+                _ => None,
+            }
+            .into_iter()
+            .flat_map(|output| output.lines())
+            .filter_map(|line| line.strip_prefix("HASHAI_POST:"));
+            let maps = match (post.next(), post.next()) {
+                (Some("owner,owner"), None) => "owner,owner",
+                (Some("owner,unbound"), None) => "owner,unbound",
+                (Some("unbound,owner"), None) => "unbound,owner",
+                (Some("unbound,unbound"), None) => "unbound,unbound",
+                _ => "unknown,unknown",
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "fish_keymap_probe reason={reason} post={maps}"
+            );
+        }
+        probe
+    };
     if cancelled.load(Ordering::SeqCst) {
-        return Probe::Cancelled;
+        return observe("cancelled", Probe::Cancelled);
     }
     let mut master = -1;
     let mut slave = -1;
@@ -641,7 +675,7 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
         )
     } != 0
     {
-        return Probe::Failed(String::new());
+        return observe("setup_failed", Probe::Failed(String::new()));
     }
     let duplicate = |fd| unsafe { libc::dup(fd) };
     let stdin = duplicate(slave);
@@ -657,7 +691,7 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
                 }
             }
         }
-        return Probe::Failed(String::new());
+        return observe("setup_failed", Probe::Failed(String::new()));
     }
     let (sender, receiver) = mpsc::sync_channel(1);
     let reader_stop = Arc::new(AtomicBool::new(false));
@@ -706,8 +740,10 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Probe::Missing,
-        Err(_) => return Probe::Failed(String::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return observe("setup_failed", Probe::Missing);
+        }
+        Err(_) => return observe("setup_failed", Probe::Failed(String::new())),
     };
     drop(command);
     let started = Instant::now();
@@ -717,15 +753,15 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
             Ok(None) if cancelled.load(Ordering::SeqCst) => {
                 terminate_bounded_group(&mut child);
                 let _ = child.wait();
-                break Err(Probe::Cancelled);
+                break Err(("cancelled", Probe::Cancelled));
             }
             Ok(None) if started.elapsed() >= Duration::from_secs(1) => {
                 terminate_bounded_group(&mut child);
                 let _ = child.wait();
-                break Err(Probe::Failed(String::new()));
+                break Err(("timed_out", Probe::Failed(String::new())));
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break Err(Probe::Failed(String::new())),
+            Err(_) => break Err(("wait_failed", Probe::Failed(String::new()))),
         }
     };
     // The shell leader may successfully exit while a startup hook leaves a
@@ -740,14 +776,19 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
     let _ = reader.join();
     let output = String::from_utf8_lossy(&output).into_owned();
     match status {
-        Ok(status) if status.success() => Probe::Ok(output),
-        Ok(_) => Probe::Failed(output),
-        Err(probe) => probe,
+        Ok(status) if status.success() => observe("success", Probe::Ok(output)),
+        Ok(_) => observe("child_exit_nonzero", Probe::Failed(output)),
+        Err((reason, probe)) => observe(reason, probe),
     }
 }
 
 #[cfg(not(unix))]
-fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool) -> Probe {
+fn bounded_interactive(
+    program: &PathBuf,
+    args: &[&str],
+    cancelled: &AtomicBool,
+    _trace_fish: bool,
+) -> Probe {
     bounded(program, args, cancelled)
 }
 
