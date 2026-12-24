@@ -73,14 +73,16 @@ def write_all(fd, data, responder=None, pending=None):
             continue
         data = data[count:]
 
-def wait_marker(fd, marker, responder, pending, progress):
-    tail = b""; deadline = time.monotonic() + TEST_TIMEOUT
+def wait_marker(fd, marker, responder, pending, progress, deadline=None):
+    tail = b""
+    if deadline is None: deadline = time.monotonic() + TEST_TIMEOUT
     while time.monotonic() < deadline:
         if pending:
             data = bytes(pending); pending.clear()
             maybe_release_progress(fd, data, progress)
             seen, tail = marker_seen(tail, data, marker)
             if seen:
+                marker_observed(marker)
                 wait_until_quiet(fd, responder, pending, progress)
                 return
         if select.select([fd], [], [], .1)[0]:
@@ -90,6 +92,7 @@ def wait_marker(fd, marker, responder, pending, progress):
             maybe_release_progress(fd, data, progress)
             seen, tail = marker_seen(tail, data, marker)
             if seen:
+                marker_observed(marker)
                 wait_until_quiet(fd, responder, pending, progress)
                 return
     raise RuntimeError("Fish did not emit readiness marker")
@@ -114,6 +117,42 @@ def marker_seen(tail, data, marker):
         return True, b""
     return False, combined[-(len(marker)-1):]
 
+# Private timings only; no PTY bytes, commands, paths or environment are exported.
+_events = {}
+_captures = 0
+def event(name):
+    if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1":
+        _events.setdefault(name, time.monotonic_ns())
+
+def marker_observed(marker):
+    if os.environ.get("HASHAI_PROGRESS_CANCEL") != "1": return
+    name = {b"__HASHAI_FISH_READY__": "generic", b"__HASHAI_FISH_SETUP_DONE__": "setup",
+            b"__HASHAI_FISH_WIDGET_DONE__": "returned"}.get(marker)
+    if name is not None: event(name)
+
+def captured():
+    global _captures
+    if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1":
+        _captures += 1
+        event("capture")
+
+def save_sync(strict):
+    dest = os.environ.get("F53_SYNC_FILE")
+    if not dest or os.environ.get("HASHAI_PROGRESS_CANCEL") != "1":
+        return
+    try:
+        with open(os.environ["HASHAI_SIGNAL_FILE"], "rb") as fh:
+            data = fh.read(4097)
+        relays = data.count(b"INT\n") if len(data) <= 4096 and data == b"INT\n" * data.count(b"INT\n") else "unknown"
+        if isinstance(relays, int) and relays > 999: relays = "unknown"
+    except (OSError, KeyError):
+        relays = "unknown"
+    with open(dest, "a", encoding="ascii") as fh:
+        print("f53_sync", "strict" if strict else "legacy",
+              "success" if os.environ.get("HASHAI_INTERRUPT_SUCCESS") == "1" else "cancel",
+              *(_events.get(k, 0) for k in ("generic", "setup", "trigger", "frames", "ctrl_c", "returned", "capture")),
+              _captures, relays, file=fh)
+
 def maybe_release_progress(fd, data, progress):
     release = os.environ.get("HASHAI_PROGRESS_RELEASE_FILE")
     if not release or os.path.exists(release): return
@@ -121,8 +160,27 @@ def maybe_release_progress(fd, data, progress):
     first = progress.find(PROGRESS_FRAMES[0])
     second = progress.find(PROGRESS_FRAMES[1], first + len(PROGRESS_FRAMES[0])) if first >= 0 else -1
     if second >= 0:
-        if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1": os.write(fd, b"\x03")
+        if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1":
+            event("frames")
+            os.write(fd, b"\x03")
+            event("ctrl_c")
         with open(release, "xb"): pass
+
+def send_groups(master, groups, responder, pending, progress, strict, deadline):
+    if strict and (len(groups) != 3 or not groups[1].endswith(b"\x18") or groups[2] != b"\x14"):
+        raise RuntimeError("invalid strict interrupt groups")
+    for index, group in enumerate(groups):
+        if strict and time.monotonic() >= deadline:
+            raise RuntimeError("Fish did not finish interrupt phases in time")
+        write_all(master, group, responder, pending)
+        if index == (1 if strict else 0): event("trigger")
+        if group == b"\x14": captured()
+        if index + 1 < len(groups):
+            if strict:
+                marker = (b"__HASHAI_FISH_SETUP_DONE__", b"__HASHAI_FISH_WIDGET_DONE__")[index]
+                wait_marker(master, marker, responder, pending, progress, deadline)
+            else:
+                wait_marker(master, b"__HASHAI_FISH_READY__", responder, pending, progress)
 
 def main():
     groups = open(sys.argv[1], "rb").read().split(b"\0")
@@ -135,16 +193,17 @@ def main():
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     proc = subprocess.Popen([os.environ.get("HASHAI_FISH_BIN", "fish"), "--no-config", "--interactive"], stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_tty, close_fds=True)
     os.close(slave); os.set_blocking(master, False)
+    strict = os.environ.get("F53_STRICT") == "1" and os.environ.get("HASHAI_PROGRESS_CANCEL") == "1"
     try:
-        for index, group in enumerate(groups):
-            write_all(master, group, responder, pending)
-            if index + 1 < len(groups): wait_marker(master, b"__HASHAI_FISH_READY__", responder, pending, progress)
-        deadline=time.monotonic()+TEST_TIMEOUT
+        deadline = time.monotonic() + TEST_TIMEOUT if strict else None
+        send_groups(master, groups, responder, pending, progress, strict, deadline)
+        if not strict: deadline=time.monotonic()+TEST_TIMEOUT
         retry_capture = time.monotonic() + .5
         while proc.poll() is None:
             if time.monotonic()>deadline: raise RuntimeError("Fish did not exit")
-            if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1" and time.monotonic() >= retry_capture:
+            if not strict and os.environ.get("HASHAI_PROGRESS_CANCEL") == "1" and time.monotonic() >= retry_capture:
                 os.write(master, b"\x14")
+                captured()
                 retry_capture = time.monotonic() + .5
             if select.select([master], [], [], .1)[0]:
                 try:
@@ -157,4 +216,6 @@ def main():
     finally:
         if proc.poll() is None: os.killpg(proc.pid, signal.SIGKILL); proc.wait()
         os.close(master)
+        try: save_sync(strict)
+        except OSError: pass  # Preserve original test exit; aggregate detects missing traces.
 if __name__ == "__main__": raise SystemExit(main())
