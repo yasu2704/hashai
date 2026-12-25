@@ -478,6 +478,7 @@ hashai doctor
 - Bash、Zsh、Fishごとに入力バッファ取得・置換を統合テストする。
 - 製品のテスト対象はLinuxとmacOSのそれぞれでBash・Zsh・Fishを組み合わせた6環境とする。
 - 当面、pushとPRのGitHub ActionsではUbuntuのBash・Zsh・Fish統合テストとqualityジョブだけを実行する。macOSはサポート対象のままだが、macOS固有の不具合はこのCIでは検出できない。
+- push での CI 対象は `main`・`fix/*`・`ci/*` とし、PR の CI は別に実行する。
 - 空白、引用符、改行、日本語、絵文字を含む入力を検証する。
 - 危険なコマンドが自動実行されないことをテストする。
 - Gitリポジトリ内外の双方で動作を検証する。
