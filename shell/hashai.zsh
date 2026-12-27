@@ -12,7 +12,7 @@ __hashai_zsh_replace_buffer() {
     setopt localtraps
     local trigger=${HASHAI_TRIGGER:-$__hashai_zsh_trigger}
     local request output error generated worker core_status original_buffer original_cursor
-    local locale_name frame_index interrupted=0
+    local locale_name frame_index interrupted=0 preserve_input=0
     local -a frames
 
     # ZLE widgets run with stdin/stdout redirected even when their editor is
@@ -68,12 +68,16 @@ __hashai_zsh_replace_buffer() {
     core_status=$?
     BUFFER=$original_buffer
     CURSOR=$original_cursor
-    if [[ -s $error ]]; then
-        cat -- "$error" >&2 || print -u2 -- 'hashai: could not forward command diagnostic; input preserved'
+    if [[ -s $error ]] && ! cat -- "$error" >&2; then
+        preserve_input=1
+        print -u2 -- 'hashai: could not forward command diagnostic; input preserved'
     fi
     if (( core_status != 0 )); then
-        rm -f -- "$output" "$error"
+        preserve_input=1
         print -u2 -- 'hashai: command generation failed; input preserved'
+    fi
+    if (( preserve_input )); then
+        rm -f -- "$output" "$error"
         zle redisplay
         return 0
     fi

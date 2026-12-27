@@ -98,3 +98,42 @@ PY
     chmod +x "$directory/hashai"
     : "$shell_name"
 }
+
+# Scope the fault to this case's actual nonempty warning file. All other cat
+# calls (in particular the successful Core output read) use the real utility.
+setup_forwarding_fault() {
+    local probe=$1 artifact=$2 delivery=$3
+    local real_cat
+    real_cat=$(command -p -v cat)
+    mkdir -p "$probe/bin" "$probe/tmp"
+    printf '%s\n' "$HASHAI_CONTRACT_REVIEW_WARNING" >"$probe/warning"
+    cat >"$probe/bin/cat" <<'EOF'
+#!/bin/sh
+case ${2-} in
+    "$TMPDIR"/hashai-*-err.*)
+        if [ "$#" = 2 ] && [ "$1" = -- ] && cmp -s "$2" "$HASHAI_FAULT_DIR/warning"; then
+            : >"$HASHAI_FAULT_DIR/forward-failed"
+            exit 1
+        fi
+        ;;
+esac
+exec "$HASHAI_REAL_CAT" "$@"
+EOF
+    chmod +x "$probe/bin/cat"
+    export HASHAI_FAULT_DIR="$probe" HASHAI_FAULT_ARTIFACT="$artifact" HASHAI_REAL_CAT="$real_cat"
+    export HASHAI_NOTICE='hashai: could not forward command diagnostic; input preserved' HASHAI_NOTICE_DELIVERY="$delivery"
+    export TMPDIR="$probe/tmp" PATH="$probe/bin:$PATH"
+}
+
+assert_forwarding_fault() {
+    local log=$1
+    test -f "$HASHAI_FAULT_DIR/forward-failed"
+    if [[ $HASHAI_NOTICE_DELIVERY == failed ]]; then
+        test -f "$HASHAI_FAULT_DIR/notice-failed"
+        if grep -Fq "$HASHAI_NOTICE" "$log"; then return 1; fi
+    else
+        grep -Fq "$HASHAI_NOTICE" "$log"
+    fi
+    if grep -Fq "$HASHAI_CONTRACT_REVIEW_WARNING" "$log"; then return 1; fi
+    rmdir "$TMPDIR"
+}
