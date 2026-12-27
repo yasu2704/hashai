@@ -14,6 +14,10 @@ if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 2) ))
     exit 1
 fi
 
+# Report the interpreter selected for the PTY, not necessarily this script's Bash.
+# shellcheck disable=SC2016 # Expand BASH_VERSION in the selected interpreter.
+"$HASHAI_BASH_BIN" --noprofile --norc -c 'printf "Bash Readline PTY target: %s\n" "$BASH_VERSION"'
+
 test_dir=$(mktemp -d)
 test_dir=$(cd "$test_dir" && pwd -P)
 trap 'rm -rf "$test_dir"' EXIT
