@@ -277,7 +277,7 @@ impl IntegrationManager {
         desired: &OwnershipManifest,
         manifest_bytes: &[u8],
         prior: Option<&OwnershipManifest>,
-    ) -> Result<TransactionJournal, HashaiError> {
+    ) -> Result<Option<TransactionJournal>, HashaiError> {
         let path = self.journal_path(shell);
         let desired_loader = desired.loader.as_ref();
         let prior_loader = prior.and_then(|value| value.loader.as_ref());
@@ -294,6 +294,17 @@ impl IntegrationManager {
                 return Err(HashaiError::Integration(
                     "foreign or stale integration journal conflicts with this operation".to_owned(),
                 ));
+            }
+            // After manifest publication the old auto loader is no longer in
+            // either manifest. Finishing that transaction is cleanup only.
+            if operation == "install"
+                && *shell == Shell::Fish
+                && desired_loader.is_none()
+                && prior == Some(desired)
+                && existing.resolved_fixed_targets.len() == 3
+            {
+                self.verify_published_fish_transition(&existing, desired, manifest_bytes)?;
+                return Ok(None);
             }
             let mut expected_targets = vec![(
                 desired.artifact.resolved_path.as_str(),
@@ -331,7 +342,7 @@ impl IntegrationManager {
                     ));
                 }
             }
-            return Ok(existing);
+            return Ok(Some(existing));
         }
         let artifact_current = current_hash(Path::new(&desired.artifact.resolved_path))?;
         let artifact_allowed = match prior {
@@ -410,7 +421,79 @@ impl IntegrationManager {
                 "injected integration transaction interruption".to_owned(),
             ));
         }
-        Ok(journal)
+        Ok(Some(journal))
+    }
+
+    fn verify_published_fish_transition(
+        &self,
+        journal: &TransactionJournal,
+        desired: &OwnershipManifest,
+        manifest_bytes: &[u8],
+    ) -> Result<(), HashaiError> {
+        let conflict = || {
+            HashaiError::Integration("published Fish transition conflict; no files changed".into())
+        };
+        let [artifact, loader, manifest] = journal.resolved_fixed_targets.as_slice() else {
+            return Err(conflict());
+        };
+        if journal.format_version != 1
+            || journal.desired_mode != "manual"
+            || journal.generation_id.is_empty()
+            || !matches!(
+                (journal.completed_phase.as_str(), journal.sequence),
+                ("loader-published-or-not-applicable", 2..) | ("manifest-published", 3..)
+            )
+        {
+            return Err(conflict());
+        }
+
+        let loader_path = resolve_fish_loader_path()?;
+        validate_existing_ancestors(&loader_path)?;
+        let manifest_hash = sha256(manifest_bytes);
+        for (target, path, hash) in [
+            (
+                artifact,
+                self.artifact_path(&Shell::Fish),
+                Some(desired.artifact.sha256.as_str()),
+            ),
+            (loader, loader_path.clone(), None),
+            (
+                manifest,
+                self.manifest_path(&Shell::Fish),
+                Some(manifest_hash.as_str()),
+            ),
+        ] {
+            if target.resolved_path != path_string(&path)?
+                || target.desired_sha256.as_deref() != hash
+                || current_hash(&path)?.as_deref() != hash
+            {
+                return Err(conflict());
+            }
+        }
+
+        // Cross-check the three pre-state hashes against the old auto
+        // manifest's serialized identity. Never follow a recorded path.
+        let previous_hash = |target: &JournalTarget| {
+            target
+                .pre_sha256
+                .clone()
+                .filter(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .ok_or_else(conflict)
+        };
+        let mut auto = desired.clone();
+        auto.desired_mode = "auto".to_owned();
+        auto.artifact.sha256 = previous_hash(artifact)?;
+        auto.loader = Some(ManagedFile {
+            resolved_path: path_string(&loader_path)?,
+            sha256: previous_hash(loader)?,
+        });
+        let auto_bytes = serde_json::to_vec_pretty(&auto).map_err(|_| conflict())?;
+        if manifest.pre_sha256.as_deref() != Some(sha256(&auto_bytes).as_str()) {
+            return Err(conflict());
+        }
+        Ok(())
     }
 
     fn advance_journal(
@@ -578,13 +661,22 @@ impl IntegrationManager {
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| HashaiError::Integration(error.to_string()))?;
-        let mut journal = self.prepare_journal(
+        let Some(mut journal) = self.prepare_journal(
             operation,
             shell,
             &manifest,
             &manifest_bytes,
             prior_manifest.as_ref(),
-        )?;
+        )?
+        else {
+            fs::remove_file(self.journal_path(shell))?;
+            return Ok(InstallOutcome {
+                artifact: WriteOutcome::Unchanged,
+                loader: Some(WriteOutcome::Absent),
+                manifest: WriteOutcome::Unchanged,
+                artifact_path,
+            });
+        };
         let artifact_outcome = match fs::symlink_metadata(&artifact_path) {
             Ok(_) => {
                 ensure_regular_file(&artifact_path, "integration artifact")?;
