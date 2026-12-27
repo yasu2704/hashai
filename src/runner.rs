@@ -1,9 +1,10 @@
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
+    os::fd::AsRawFd,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -154,32 +155,14 @@ impl CodexRunner {
                     ),
                 )),
             })?;
-        if let Some(mut stdin) = child.stdin.take()
-            && let Err(error) = stdin.write_all(request.prompt.as_bytes())
-        {
-            terminate_process_group(&mut child)?;
-            return Err(error.into());
-        }
-
+        // Spawn retries are outside the deadline; prompt transfer and execution share it.
         let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if cancelled.load(Ordering::SeqCst) {
+        let status = match supervise(&mut child, &request, cancelled, started) {
+            Ok(status) => status,
+            Err(error) => {
                 terminate_process_group(&mut child)?;
-                return Err(HashaiError::Cancelled(
-                    "Codex generation was cancelled".to_owned(),
-                ));
+                return Err(error);
             }
-            if started.elapsed() >= request.timeout {
-                terminate_process_group(&mut child)?;
-                return Err(HashaiError::Timeout(format!(
-                    "Codex generation exceeded the {} second timeout",
-                    request.timeout.as_secs_f64()
-                )));
-            }
-            thread::sleep(Duration::from_millis(10));
         };
 
         if !status.success() {
@@ -197,6 +180,88 @@ impl CodexRunner {
         }
         command.spawn()
     }
+}
+
+fn supervise(
+    child: &mut Child,
+    request: &RunRequest,
+    cancelled: &AtomicBool,
+    started: Instant,
+) -> Result<ExitStatus, HashaiError> {
+    let monitor_interval = || {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(HashaiError::Cancelled(
+                "Codex generation was cancelled".to_owned(),
+            ));
+        }
+        let remaining = request.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(HashaiError::Timeout(format!(
+                "Codex generation exceeded the {} second timeout",
+                request.timeout.as_secs_f64()
+            )));
+        }
+        Ok(remaining.min(Duration::from_millis(10)))
+    };
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing Codex stdin pipe"))?;
+    set_nonblocking(&stdin)?;
+    let mut pending = request.prompt.as_bytes();
+    while !pending.is_empty() {
+        let interval = monitor_interval()?;
+        // A helper may still consume stdin after the leader exits. Let the pipe
+        // report an actual disconnect; classify the leader only after full delivery.
+        match stdin.write(pending) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+            Ok(n) => pending = &pending[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_writable(&stdin, interval)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    drop(stdin); // Deliver EOF before waiting for output.
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::sleep(monitor_interval()?);
+    }
+}
+
+fn set_nonblocking(stdin: &ChildStdin) -> io::Result<()> {
+    let fd = stdin.as_raw_fd();
+    // SAFETY: stdin owns a live pipe descriptor; F_GETFL takes no additional argument.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFL takes an integer flag set. Change only the parent's write end.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn wait_for_writable(stdin: &ChildStdin, interval: Duration) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: stdin.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // poll has millisecond resolution. Avoid spinning for the last fraction of a tick.
+    let millis = interval.as_millis().max(1) as libc::c_int;
+    // SAFETY: fd is one live pollfd; interval is bounded by the 10 ms monitor tick.
+    if unsafe { libc::poll(&mut fd, 1, millis) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // On timeout, interruption, or readiness, recheck controls before writing again.
+    Ok(())
 }
 
 fn private_temp_file() -> Result<NamedTempFile, HashaiError> {
@@ -449,5 +514,51 @@ mod tests {
         .unwrap_err();
         assert_eq!(nonbusy_error.exit_code(), ExitCode::General as i32);
         assert_eq!(nonbusy_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prompt_transfer_retains_leader_failure_when_a_helper_drains_stdin() {
+        let runner = CodexRunner::with_test_spawn(Arc::new(|command| {
+            let mut child = command.spawn()?;
+            // Arrange a known ordering without closing the writer (Child::wait closes it).
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    terminate_process_group(&mut child).map_err(std::io::Error::other)?;
+                    return Err(std::io::Error::other("fixture leader did not exit"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(child)
+        }));
+        let mut codes = Vec::new();
+        for diagnostic in ["not logged in", "model unavailable"] {
+            let temp = tempfile::tempdir().unwrap();
+            let executable = temp.path().join("codex-with-helper");
+            fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nexec 3<&0\ncat <&3 >/dev/null &\necho '{diagnostic}' >&2\nexit 1\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let request = RunRequest {
+                executable,
+                prompt: "x".repeat(4 * 1024 * 1024),
+                current_dir: temp.path().to_path_buf(),
+                codex: CodexConfig::default(),
+                timeout: Duration::from_secs(2),
+            };
+            let error = runner.run(request, &AtomicBool::new(false)).unwrap_err();
+            codes.push(error.exit_code());
+        }
+        assert_eq!(
+            codes,
+            [
+                ExitCode::Unauthenticated as i32,
+                ExitCode::ModelUnavailable as i32
+            ]
+        );
     }
 }

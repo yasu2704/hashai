@@ -496,3 +496,86 @@ fn ac6_cancel_escalates_past_a_term_ignoring_descendant() {
         .unwrap();
     assert_process_gone(pid);
 }
+
+const LARGE_PROMPT_BYTES: usize = 4 * 1024 * 1024;
+
+fn assert_interrupted_during_prompt(expected: ExitCode) {
+    let temp = TempDir::new().unwrap();
+    // Reading just one byte proves transfer started. The remaining prompt cannot
+    // fit in the pipe. The finite sleep bounds even a regression to blocking writes.
+    let body = r#"
+dd bs=1 count=1 of=prefix 2>/dev/null
+trap '' TERM
+sleep 8 &
+watchdog=$!
+printf '%s\n%s\n' "$$" "$watchdog" > ready.tmp
+mv ready.tmp ready
+wait "$watchdog"
+: > watchdog-fired
+"#;
+    let mut task = request(fake(&temp, body), &temp);
+    task.prompt = "x".repeat(LARGE_PROMPT_BYTES);
+    let cancel = matches!(expected, ExitCode::Cancelled);
+    task.timeout = Duration::from_secs(if cancel { 20 } else { 1 });
+    let flag = AtomicBool::new(false);
+    let ready = temp.path().join("ready");
+    let error = thread::scope(|scope| {
+        if cancel {
+            scope.spawn(|| {
+                wait_for_file(&ready, "one-byte prompt transfer");
+                flag.store(true, Ordering::SeqCst);
+            });
+        }
+        CodexRunner::new().run(task, &flag).unwrap_err()
+    });
+    assert_eq!(fs::read(temp.path().join("prefix")).unwrap(), b"x");
+    assert_eq!(error.exit_code(), expected as i32, "{error}");
+    assert!(!temp.path().join("watchdog-fired").exists());
+    for pid in fs::read_to_string(ready).unwrap().lines() {
+        assert_process_gone(pid.parse().unwrap());
+    }
+}
+
+#[test]
+fn prompt_transfer_timeout_interrupts_a_stalled_pipe() {
+    assert_interrupted_during_prompt(ExitCode::Timeout);
+}
+
+#[test]
+fn prompt_transfer_cancel_interrupts_a_stalled_pipe() {
+    assert_interrupted_during_prompt(ExitCode::Cancelled);
+}
+
+#[test]
+fn prompt_transfer_preserves_every_byte_and_delivers_eof() {
+    let temp = TempDir::new().unwrap();
+    let body = r#"
+while [ "$1" != --output-last-message ]; do shift; done
+cat > received
+printf '%s' '{"command":"printf ok","risk":"safe"}' > "$2"
+"#;
+    let mut task = request(fake(&temp, body), &temp);
+    let prompt = "A\0日本語\n".repeat(100_000);
+    task.prompt = prompt.clone();
+    let result = CodexRunner::new()
+        .run(task, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(result.command, "printf ok");
+    assert!(fs::read(temp.path().join("received")).unwrap() == prompt.as_bytes());
+}
+
+#[test]
+fn prompt_transfer_rejects_early_success_with_unwritten_input() {
+    let temp = TempDir::new().unwrap();
+    let body = r#"
+while [ "$1" != --output-last-message ]; do shift; done
+printf '%s' '{"command":"printf ok","risk":"safe"}' > "$2"
+exit 0
+"#;
+    let mut task = request(fake(&temp, body), &temp);
+    task.prompt = "x".repeat(LARGE_PROMPT_BYTES);
+    let error = CodexRunner::new()
+        .run(task, &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!(error.exit_code(), ExitCode::General as i32, "{error}");
+}
