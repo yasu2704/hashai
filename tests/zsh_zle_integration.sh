@@ -258,6 +258,29 @@ for mode in review dangerous; do
     test ! -e "$test_dir/autoexecuted"
 done
 
+
+# Exercise the real ZLE binding, with and without a writable fallback notice.
+for delivery in delivered failed; do (
+    setup_forwarding_fault "$test_dir/forward-$delivery" "$artifact" "$delivery"
+    cat >"$HASHAI_FAULT_DIR/widget" <<'EOF'
+source "$HASHAI_FAULT_ARTIFACT"
+print() {
+    if [[ ${argv[-1]-} == "$HASHAI_NOTICE" && $HASHAI_NOTICE_DELIVERY == failed ]]; then
+        : >"$HASHAI_FAULT_DIR/notice-failed"
+        return 1
+    fi
+    builtin print "$@"
+}
+EOF
+    line='@@ keep  日本語 😀'
+    rm -f "$test_dir/buffer" "$test_dir/cursor"
+    run_tty "$HASHAI_FAULT_DIR/widget" review "$line" 4 e '@@ '
+    assert_file_equals <(printf '%s' "${line#'@@ '}") "$TTY_REQUEST"
+    assert_file_equals <(printf '%s' "$line") "$TTY_BUFFER"
+    assert_file_equals <(printf '4\n') "$TTY_CURSOR"
+    assert_forwarding_fault "$TTY_LOG"
+); done
+
 # Literal Ctrl+X reaches the installed widget. Ctrl+U clears the replacement
 # rather than Enter executing it, so the fake Core's touch must not run.
 printf '%s' 'dispatch 日本語 😀' >"$test_dir/expected-dispatch-request"

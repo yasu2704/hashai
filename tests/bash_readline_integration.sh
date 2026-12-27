@@ -174,6 +174,31 @@ for mode in review dangerous; do
     test ! -e "$test_dir/autoexecuted"
 done
 
+
+# A valid, warning-bearing result is not usable if forwarding failed. Capture
+# the actual Readline state after Ctrl-X, without submitting the command.
+for delivery in delivered failed; do (
+    setup_forwarding_fault "$test_dir/forward-$delivery" "$artifact" "$delivery"
+    cat >"$HASHAI_FAULT_DIR/widget" <<'EOF'
+source "$HASHAI_FAULT_ARTIFACT"
+set -e
+printf() {
+    if [[ ${2-} == "$HASHAI_NOTICE" && $HASHAI_NOTICE_DELIVERY == failed ]]; then
+        : >"$HASHAI_FAULT_DIR/notice-failed"
+        return 1
+    fi
+    builtin printf "$@"
+}
+EOF
+    line='@@ keep  日本語 😀'
+    rm -f "$test_dir/dispatch-result"
+    run_binding_dispatch "$HASHAI_FAULT_DIR/widget" review "$line" 4 '@@ ' >"$HASHAI_FAULT_DIR/files"
+    readarray -t files <"$HASHAI_FAULT_DIR/files"
+    assert_file_equals <(printf '%s' "${line#'@@ '}") "${files[0]}"
+    assert_file_equals <(printf '%s\n4\n' "$line") "${files[1]}"
+    assert_forwarding_fault "$test_dir/dispatch.log"
+); done
+
 # A literal Ctrl+X reaches the bind -x function in the PTY. Ctrl+U clears the
 # replacement instead of Enter executing it; the fake Core's touch command
 # therefore proves the artifact never auto-executes generated text.

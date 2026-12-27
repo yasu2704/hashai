@@ -154,6 +154,29 @@ for mode in review dangerous; do
     if grep -E 'string match:|unknown option| has ended|command generation failed' "$d/log" >/dev/null; then printf '%s stderr exceeded its allowlist\n' "$mode" >&2; exit 1; fi
     test ! -e "$d/auto"
 done
+
+# run also verifies that no worker, handler or temporary file survived.
+for delivery in delivered failed; do (
+    setup_forwarding_fault "$d/forward-$delivery" "$a" "$delivery"
+    cat >"$HASHAI_FAULT_DIR/widget" <<'EOF'
+source "$HASHAI_FAULT_ARTIFACT"
+function echo
+    if test "$HASHAI_NOTICE_DELIVERY" = failed; and contains -- "$HASHAI_NOTICE" $argv
+        printf x >"$HASHAI_FAULT_DIR/notice-failed"
+        return 1
+    end
+    builtin echo $argv
+end
+EOF
+    line='@@ keep  日本語 😀'
+    rm -f "$d/buffer" "$d/cursor"
+    run review "$line" 4 default '@@ ' "$HASHAI_FAULT_DIR/widget"
+    cmp <(printf '%s' "${line#'@@ '}") "$d/request"
+    cmp <(printf '%s' "$line") "$d/buffer"
+    cmp <(printf '4\n') "$d/cursor"
+    assert_forwarding_fault "$d/log"
+); done
+
 # Fish owns editor normalization before this contract boundary; request bytes
 # are compared to the captured exposed buffer above.
 run success __NORMALIZED_MULTILINE__ 0 default; printf '%s' $'# first natural language\n日本語 😀 second line' >"$d/expected-exposed"; cmp "$d/expected-exposed" "$d/exposed"; printf '%s' $'first natural language\n日本語 😀 second line' >"$d/expected-request"; cmp "$d/expected-request" "$d/request"

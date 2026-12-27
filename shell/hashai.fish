@@ -149,13 +149,17 @@ function __hashai_fish_replace_buffer
     set -l core_status $__hashai_fish_worker_status
     __hashai_fish_cleanup_worker_state --preserve-active
     printf '%s%s' "$progress_cr" "$progress_el" >&2
-    if test -s "$stderr_file"
-        command cat -- "$stderr_file" >&2
-        or echo 'hashai: could not forward command diagnostic; input preserved' >&2
+    set -l preserve_input 0
+    if test -s "$stderr_file"; and not command cat -- "$stderr_file" >&2
+        set preserve_input 1
+        echo 'hashai: could not forward command diagnostic; input preserved' >&2
     end
     if test "$core_status" -ne 0
-        command rm -f -- "$stdout_file" "$stderr_file"
+        set preserve_input 1
         echo 'hashai: command generation failed; input preserved' >&2
+    end
+    if test "$preserve_input" -ne 0
+        command rm -f -- "$stdout_file" "$stderr_file"
         commandline -f repaint
         __hashai_fish_cleanup_worker_state
         return 0

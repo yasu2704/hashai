@@ -37,7 +37,7 @@ __hashai_bash_progress_clear() {
 
 __hashai_bash_replace_line() {
     local trigger=${HASHAI_TRIGGER:-$__hashai_bash_trigger}
-    local request command output error status original_line original_point
+    local request command output error status=0 original_line original_point preserve_input=0
 
     # The binding installer is normally the only entry point, but retaining
     # this guard also makes an explicitly disabled generated artifact inert if
@@ -78,17 +78,21 @@ __hashai_bash_replace_line() {
     __hashai_bash_progress_draw "${__hashai_bash_progress_frames[0]}"
     # Bash has no public callback-time redisplay API. Keep Core in the terminal
     # foreground and use one transient frame without a background timer.
-    HASHAI_BASH_FOREGROUND_HANDOFF=1 command hashai generate --shell bash -- "$request" >"$output" 2>"$error"
-    status=$?
+    HASHAI_BASH_FOREGROUND_HANDOFF=1 command hashai generate --shell bash -- "$request" >"$output" 2>"$error" || status=$?
     __hashai_bash_progress_clear
-    if [[ -s $error ]]; then
-        cat -- "$error" >&2 || printf '%s\n' 'hashai: could not forward command diagnostic; input preserved' >&2
+    if [[ -s $error ]] && ! cat -- "$error" >&2; then
+        preserve_input=1
+        # The notice is best-effort even when the caller enables errexit.
+        printf '%s\n' 'hashai: could not forward command diagnostic; input preserved' >&2 || :
     fi
     if (( status != 0 )); then
+        preserve_input=1
+        printf '%s\n' 'hashai: command generation failed; input preserved' >&2 || :
+    fi
+    if (( preserve_input )); then
         rm -f -- "$output" "$error"
         READLINE_LINE=$original_line
         READLINE_POINT=$original_point
-        printf '%s\n' 'hashai: command generation failed; input preserved' >&2
         return 0
     fi
 
