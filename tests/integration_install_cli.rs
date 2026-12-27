@@ -620,6 +620,148 @@ fn ac2_fish_auto_to_manual_crash_boundaries_never_leave_a_broken_source() {
     }
 }
 
+const MANUAL_FISH: [&str; 6] = [
+    "integration",
+    "install",
+    "fish",
+    "--manual",
+    "--keybinding",
+    "ctrl-x",
+];
+
+fn interrupt_fish_transition(temp: &tempfile::TempDir, fault: &str) -> (Vec<u8>, Vec<u8>) {
+    command(temp)
+        .args(["integration", "install", "fish"])
+        .assert()
+        .success();
+    let old_artifact = fs::read(temp.path().join("data/hashai/integrations/hashai.fish")).unwrap();
+    let old_loader = fs::read(temp.path().join("config/fish/conf.d/hashai.fish")).unwrap();
+    command(temp)
+        .env("HASHAI_TEST_INTEGRATION_FAULT_PHASE", fault)
+        .args(MANUAL_FISH)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            "injected integration transaction interruption",
+        ));
+    (old_artifact, old_loader)
+}
+
+#[test]
+fn fish_manual_transition_finishes_on_either_side_of_the_manifest_marker() {
+    for (fault, marker, sequence) in [
+        (
+            "before-manifest-published",
+            "loader-published-or-not-applicable",
+            2,
+        ),
+        ("manifest-published", "manifest-published", 3),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        interrupt_fish_transition(&temp, fault);
+        let data = temp.path().join("data/hashai/integrations");
+        let loader = temp.path().join("config/fish/conf.d/hashai.fish");
+        let journal = data.join("fish.journal.json");
+        let progress: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(progress["completed_phase"], marker);
+        assert_eq!(progress["sequence"], sequence);
+        let artifact = data.join("hashai.fish");
+        let manifest = data.join("fish.manifest.json");
+        let artifact_bytes = fs::read(&artifact).unwrap();
+        let manifest_bytes = fs::read(&manifest).unwrap();
+        let published: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(published["desired_mode"], "manual");
+        assert_eq!(published.get("loader"), Some(&serde_json::Value::Null));
+        assert!(
+            std::str::from_utf8(&artifact_bytes)
+                .unwrap()
+                .contains("keybinding \\cx")
+        );
+        assert!(!loader.exists(), "{fault}");
+
+        for _ in 0..2 {
+            command(&temp).args(MANUAL_FISH).assert().success();
+            assert_eq!(fs::read(&artifact).unwrap(), artifact_bytes);
+            assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+            assert!(!loader.exists(), "{fault}");
+            assert!(!journal.exists(), "{fault}");
+        }
+    }
+}
+
+#[test]
+fn fish_manual_transition_rejects_inconsistent_published_state_without_writes() {
+    use serde_json::{Value, json};
+    for change in [
+        "path",
+        "order",
+        "desired hash",
+        "pre hash",
+        "mode",
+        "phase",
+        "sequence",
+        "loader ancestor",
+        "loader",
+        "artifact",
+        "manifest",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (old_artifact, old_loader) = interrupt_fish_transition(&temp, "manifest-published");
+        let data = temp.path().join("data/hashai/integrations");
+        let journal = data.join("fish.journal.json");
+        let manifest = data.join("fish.manifest.json");
+        let artifact = data.join("hashai.fish");
+        let loader = temp.path().join("config/fish/conf.d/hashai.fish");
+        let unrelated = temp.path().join("unrelated");
+        fs::write(&unrelated, b"keep").unwrap();
+        let bytes = fs::read(&journal).unwrap();
+        let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+        match change {
+            "path" => {
+                record["resolved_fixed_targets"][1]["resolved_path"] =
+                    json!(temp.path().join("absent-but-wrong"))
+            }
+            "order" => record["resolved_fixed_targets"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 1),
+            "desired hash" => {
+                record["resolved_fixed_targets"][1]["desired_sha256"] = json!("a".repeat(64))
+            }
+            "pre hash" => record["resolved_fixed_targets"][1]["pre_sha256"] = json!("a".repeat(64)),
+            "mode" => record["desired_mode"] = json!("auto"),
+            "phase" => record["completed_phase"] = json!("journal-created"),
+            "sequence" => record["sequence"] = json!(1),
+            "loader ancestor" => {
+                let parent = loader.parent().unwrap();
+                let moved = temp.path().join("elsewhere");
+                fs::rename(parent, &moved).unwrap();
+                std::os::unix::fs::symlink(moved, parent).unwrap();
+            }
+            "loader" => fs::write(&loader, old_loader).unwrap(),
+            "artifact" => fs::write(&artifact, old_artifact).unwrap(),
+            "manifest" => {
+                let mut bytes = fs::read(&manifest).unwrap();
+                bytes.push(b'\n');
+                fs::write(&manifest, bytes).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&journal, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        let snapshot = || {
+            [&journal, &manifest, &artifact, &loader, &unrelated].map(|p| match fs::read(p) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{e}"),
+            })
+        };
+        let before = snapshot();
+        command(&temp).args(MANUAL_FISH).assert().code(1);
+        assert_eq!(snapshot(), before, "{change}");
+    }
+}
+
 #[test]
 fn ac4_non_utf8_absolute_xdg_config_is_rejected_before_any_write() {
     use std::{
