@@ -391,7 +391,9 @@ hashai doctor
 
 `hashai doctor` は少なくとも以下を確認する。
 
-`--live` はCodexへのprobeに加え、選択したshellをinteractive modeで起動してユーザーのstartup configurationを読み、artifactをsourceしてkeybindingを確認する。このためnetwork、quota、latencyだけでなくstartup hookによる任意の副作用を起こしうる。既定のstatic診断はこれらを実行しない。
+`--live` はCodexへのprobeに加え、選択したshellをinteractive modeで起動してユーザーのstartup configurationを読み、keybindingを確認する。このためnetwork、quota、latencyだけでなくstartup hookによる任意の副作用を起こしうる。既定のstatic診断はこれらを実行しない。
+
+Bash/Zshではartifactをsourceする。Fishでは通常のconf.dローダーと最初のpromptイベントによる適用後、設定キーのuser bindingをdefault・insert両マップで個別に照会する。下位のpresetは競合とせず、適用前の競合の有無や変更履歴は判定しない。
 
 - Codex CLIの存在とバージョン
 - `exec`、`--ephemeral`、`--ignore-user-config`、`--ignore-rules`、`--output-schema`、`--sandbox`、必要な `--disable` 対象とプロジェクト文書無効化設定の有無

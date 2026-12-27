@@ -40,6 +40,7 @@ chmod +x "$d/fake-codex"
 HASHAI_CODEX_BIN="$d/fake-codex" HASHAI_DOCTOR_FISH_BIN="$HASHAI_FISH_BIN" HASHAI_TRIGGER='@@ ' HASHAI_KEYBINDING=ctrl-x \
     "$HASHAI_BIN" doctor --live --format json --shell fish >"$d/doctor.json"
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); c={x["id"]:x for x in r["checks"]}; assert r["schema_version"] == 2, r; assert c["integration.artifact"]["message"] == "current", r; assert c["integration.startup_loader"]["status"] == "PASS", r; assert c["integration.startup_activation"]["message"] == "current-and-active" and c["integration.startup_activation"]["status"] == "PASS", r' "$d/doctor.json"
+python3 tests/fish_doctor_keybinding.py "$HASHAI_BIN" "$HASHAI_FISH_BIN" "$d/fake-codex"
 # A prior tracked artifact may contain the broken call while still matching its
 # manifest. The public update path must replace it with the current embedding.
 inject_unsupported_call "$a" >"$d/prior.fish"

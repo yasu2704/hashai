@@ -490,7 +490,7 @@ fn live_keybinding_harness_uses_shell_specific_artifact_key_and_keymaps() {
         (
             "fish",
             "fish, version 3.6.0",
-            "ctrl-x",
+            "\x18",
             "HASHAI_DOCTOR_FISH_BIN",
         ),
     ] {
@@ -505,12 +505,19 @@ fn live_keybinding_harness_uses_shell_specific_artifact_key_and_keymaps() {
             ])
             .assert()
             .success();
+        let check_args = if shell_name == "fish" {
+            format!(r#"[ "$3" = -- ] && [ "$4" = '{key}' ] && echo 'HASHAI_FISH_POST:owner,owner'"#)
+        } else {
+            format!(
+                r#"case "$*" in *hashai.{shell_name}*'{key}'*) printf '%s\n' 'HASHAI_PRE:unbound,unbound' 'HASHAI_POST:owner,owner' 'HASHAI_UNCHANGED:no';; *) exit 1;; esac"#
+            )
+        };
         let shell = fake_tool(
             &temp,
             &format!("fake-{shell_name}"),
             &format!(
-                r#"if [ "${{1:-}}" = --version ]; then echo '{version}'; exit 0; fi
-case "$*" in *hashai.{shell_name}*'{key}'*) printf '%s\n' 'HASHAI_PRE:unbound,unbound' 'HASHAI_POST:owner,owner' 'HASHAI_UNCHANGED:no'; exit 0;; *) exit 1;; esac"#
+                r#"if [ "$1" = --version ]; then echo '{version}'; exit 0; fi
+{check_args}"#
             ),
         );
         let output = command(&temp, &codex)

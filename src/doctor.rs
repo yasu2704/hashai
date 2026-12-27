@@ -208,7 +208,7 @@ pub fn run(
     } else {
         warn("keybinding inspection requires --live")
     };
-    let activation_proven = live && keybinding.status == Status::Pass;
+    let activation_proven = live && config.trigger_enabled && keybinding.status == Status::Pass;
     checks.push(named("keybinding", keybinding));
     let (artifact, loader, activation) = integration_checks(&shell, config, activation_proven);
     checks.push(named("integration.artifact", artifact));
@@ -362,8 +362,8 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
         (Shell::Bash, "ctrl-x") => "\\C-x",
         (Shell::Zsh, "ctrl-g") => "^G",
         (Shell::Zsh, "ctrl-x") => "^X",
-        (Shell::Fish, "ctrl-g") => "ctrl-g",
-        (Shell::Fish, "ctrl-x") => "ctrl-x",
+        (Shell::Fish, "ctrl-g") => "\x07",
+        (Shell::Fish, "ctrl-x") => "\x18",
         _ => return warn("keybinding shell is unknown"),
     };
     let script = keymap_harness_script(shell);
@@ -373,13 +373,13 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
         // Hashai mutates it; the subprocess is still bounded and session-isolated.
         Shell::Bash => vec!["-ic", &script, "hashai-doctor", &artifact, key],
         Shell::Zsh => vec!["-ic", &script, "hashai-doctor", &artifact, key],
-        Shell::Fish => vec!["-ic", &script, &artifact, key],
+        Shell::Fish => vec!["-ic", &script, "--", key],
         Shell::Auto => unreachable!(),
     };
     match bounded_interactive(&shell_executable(shell), &args, cancelled) {
-        Probe::Ok(_) if *shell == Shell::Fish && config.trigger_enabled => pass(
-            "configured keybinding was unbound or Hashai-owned before loading and is Hashai-owned after loading",
-        ),
+        Probe::Ok(output) if *shell == Shell::Fish => {
+            fish_keymap_result(&output, config.trigger_enabled)
+        }
         Probe::Ok(output) => keymap_result(&output, config.trigger_enabled, *shell == Shell::Bash),
         Probe::Cancelled => fail(7, "keybinding inspection cancelled"),
         Probe::Missing | Probe::Failed(_) => warn("keybinding inspection could not run"),
@@ -475,30 +475,96 @@ post_emacs=$(bindkey -M emacs "$2")
 post_viins=$(bindkey -M viins "$2")
 print -r -- "HASHAI_POST:$(classify "$post_emacs"),$(classify "$post_viins")"
 [[ $pre_emacs == "$post_emacs" && $pre_viins == "$post_viins" ]] && print -r -- HASHAI_UNCHANGED:yes || print -r -- HASHAI_UNCHANGED:no"#.to_owned(),
-        Shell::Fish => r#"function classify_map
-    if bind --user -M $argv[1] | string match -q '*__hashai_fish_replace_buffer*'
+        Shell::Fish => r#"function __hashai_doctor_binding --argument-names mode key
+    # --user excludes the lower-priority preset. --silent suppresses only
+    # the expected missing-binding diagnostic; retain other errors privately.
+    set -l row (builtin bind --silent --user -M "$mode" -- "$key" 2>&1)
+    set -l rc $status
+    if test $rc -eq 1; and not set -q row[1]
+        echo unbound
+        return 0
+    end
+    test $rc -eq 0; and test (count $row) -eq 1; or return 1
+
+    # Fish emits a recreatable command. Tokenize, never evaluate, its arguments.
+    set -l fields
+    builtin printf '%s\n' "$row" | builtin read --tokenize --array fields; or return 1
+    test "$fields[1]" = bind; or return 1
+    set -e fields[1]
+    if test "$fields[1]" = -M
+        test "$fields[2]" = "$mode"; or return 1
+        set -e fields[1..2]
+    else if test "$mode" != default
+        return 1
+    end
+    set -l switches_mode 0
+    if test "$fields[1]" = -m
+        test -n "$fields[2]"; or return 1
+        set switches_mode 1
+        set -e fields[1..2]
+    end
+    # The exact query selected the key. Fish can print its terminfo name
+    # (-k NAME), escaped control byte (3.x), or symbolic name (4.x).
+    if test "$fields[1]" = -k
+        set -e fields[1]
+    else if not contains -- "$fields[1]" "$key"
+        switch "$key:$fields[1]"
+            case \cg:ctrl-g \cx:ctrl-x
+            case '*'
+                return 1
+        end
+    end
+    test -n "$fields[1]"; and set -q fields[2]; or return 1
+    if test $switches_mode -eq 0; and test (count $fields) -eq 2; and test "$fields[2]" = __hashai_fish_replace_buffer
         echo owner
     else
-        echo unbound
+        echo foreign
     end
 end
-if not functions -q __hashai_fish_loader_activate
-    source $__fish_config_dir/conf.d/hashai.fish
-end
+# An interactive -c invocation reads startup files but does not display its
+# first prompt. Run all first-prompt hooks, even if the one-shot loader hook
+# is gone. Re-sourcing the loader here would overwrite the user's bindings.
 emit fish_prompt
-set -l pre_default (classify_map default)
-set -l pre_insert (classify_map insert)
-printf 'HASHAI_PRE:%s,%s\n' $pre_default $pre_insert
-set -l post_default (classify_map default)
-set -l post_insert (classify_map insert)
-printf 'HASHAI_POST:%s,%s\n' $post_default $post_insert
-if test "$pre_default" = "$post_default"; and test "$pre_insert" = "$post_insert"
-    echo HASHAI_UNCHANGED:yes
-else
-    echo HASHAI_UNCHANGED:no
-end
-test "$post_default" = owner; and test "$post_insert" = owner"#.to_owned(),
+functions -q __hashai_fish_replace_buffer; or exit 1
+set -l d (__hashai_doctor_binding default "$argv[1]"); or exit 1
+set -l i (__hashai_doctor_binding insert "$argv[1]"); or exit 1
+# Startup output (e.g. a terminal title) need not end with a newline.
+builtin printf '\nHASHAI_FISH_POST:%s,%s\n' "$d" "$i""#.to_owned(),
         Shell::Auto => unreachable!(),
+    }
+}
+
+fn fish_keymap_result(output: &str, enabled: bool) -> Check {
+    // Interactive startup may print arbitrary text. A zero exit or a partial
+    // or repeated marker is not evidence about either of the two maps.
+    let inconclusive = || warn("Fish keybinding inspection after startup was inconclusive");
+    let mut records = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("HASHAI_FISH_POST:"));
+    let Some((default, insert)) = records.next().and_then(|row| row.split_once(',')) else {
+        return inconclusive();
+    };
+    let maps = [default, insert];
+    if records.next().is_some()
+        || !maps
+            .iter()
+            .all(|state| matches!(*state, "owner" | "foreign" | "unbound"))
+    {
+        return inconclusive();
+    }
+    if !enabled {
+        return if maps.contains(&"owner") {
+            warn("disabled configured Fish key is still Hashai-owned after startup")
+        } else {
+            pass("disabled configured Fish key is not Hashai-owned after startup")
+        };
+    }
+    if maps.contains(&"foreign") {
+        warn("configured Fish key has another binding after startup")
+    } else if maps.contains(&"unbound") {
+        warn("configured Fish key has no user binding in at least one map after startup")
+    } else {
+        pass("configured Fish key is Hashai-owned in both default and insert maps after startup")
     }
 }
 
@@ -1020,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn keymap_harnesses_query_every_required_map_before_sourcing() {
+    fn bash_and_zsh_harnesses_query_required_maps_before_sourcing() {
         let bash = keymap_harness_script(&Shell::Bash);
         assert!(
             ["bind -v", "bind -p", "bind -s", "bind -X"]
@@ -1031,11 +1097,23 @@ mod tests {
         let zsh = keymap_harness_script(&Shell::Zsh);
         assert!(zsh.contains("-M emacs") && zsh.contains("-M viins"));
         assert!(zsh.find("pre_emacs").unwrap() < zsh.find("source").unwrap());
-        let fish = keymap_harness_script(&Shell::Fish);
-        assert!(fish.contains("classify_map default") && fish.contains("classify_map insert"));
-        assert!(fish.contains("source $__fish_config_dir/conf.d/hashai.fish"));
-        assert!(fish.find("emit fish_prompt").unwrap() < fish.find("pre_default").unwrap());
-        assert!(!fish.contains("source $argv[1]"));
+    }
+
+    #[test]
+    fn fish_requires_one_complete_post_startup_observation() {
+        for output in [
+            "",
+            "HASHAI_PRE:unbound,unbound\nHASHAI_POST:owner,owner",
+            "HASHAI_FISH_POST:owner",
+            "HASHAI_FISH_POST:,owner",
+            "HASHAI_FISH_POST:owner,unknown",
+            "HASHAI_FISH_POST:owner,owner,owner",
+            "HASHAI_FISH_POST:owner,owner\nHASHAI_FISH_POST:unbound,unbound",
+        ] {
+            for enabled in [true, false] {
+                assert_eq!(fish_keymap_result(output, enabled).status, Status::Warn);
+            }
+        }
     }
 
     #[cfg(unix)]
