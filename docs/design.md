@@ -162,7 +162,8 @@ artifact はユーザーのhashaiデータディレクトリ配下の `integrati
 
 - Linux: glibcを使用するx86_64およびaarch64環境。
 - macOS: macOS 13以降のIntel MacおよびApple Silicon Mac。
-- Bash: 4.0以降。macOS標準の古いBashではなく、Homebrewなどで導入した対応バージョンを使用する。
+- Bash: 対話統合の正式対応は 5.2 以降。macOS 標準の古い Bash ではなく、Homebrew などで導入した 5.2 以降を使用する。
+  - 互換性の変更: 従来「4.0以降」と記載していたが、4.0〜5.1 での対話操作は未検証で、正式対応外とする。4.4 で CI が確認するのは、統合スクリプトの構文と、非対話シェルでの `source` による読み込みだけである。
 - Zsh: 5.8以降。
 - Fish: 3.6以降。
 - Codex CLI: 固定の最低バージョン番号ではなく、hashaiが必要とするコマンドとフラグをすべて備えたバージョンを要求する。

@@ -140,6 +140,9 @@ pub fn run(
             Probe::Failed(String::new())
         } {
             Probe::Ok(text) if version_at_least(&text, &shell) => pass("supported shell version"),
+            Probe::Ok(_) if matches!(shell, Shell::Bash) => {
+                fail(9, "interactive integration requires Bash 5.2 or later")
+            }
             Probe::Ok(_) => fail(9, "unsupported shell version"),
             Probe::Missing | Probe::Failed(_) => fail(1, "shell version unavailable or invalid"),
             Probe::Cancelled => fail(7, "shell version inspection cancelled"),

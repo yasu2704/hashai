@@ -137,6 +137,43 @@ fn ac1_ac2_ac3_ac4_ac5_ac7_static_json_is_ordered_and_redacted() {
 }
 
 #[test]
+fn doctor_reports_bash_interactive_support_boundary() {
+    let temp = TempDir::new().unwrap();
+    let codex = fake_codex(&temp, capable_fake_body());
+    for (version, supported) in [("4.4.23", false), ("5.1.16", false), ("5.2.0", true)] {
+        let bash = fake_tool(
+            &temp,
+            "version-bash",
+            &format!(r#"test "$1" = --version && echo 'GNU bash, version {version}'"#),
+        );
+        let output = command(&temp, &codex)
+            .env("HASHAI_DOCTOR_BASH_BIN", bash)
+            .args(["doctor", "--format", "json", "--shell", "bash"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "shell.version")
+            .unwrap();
+        if supported {
+            assert_eq!(output.status.code(), Some(0), "Bash {version}");
+            assert_eq!(check["status"], "PASS");
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(ExitCode::UnsupportedPlatform as i32),
+                "Bash {version}"
+            );
+            assert_eq!(check["status"], "FAIL");
+            assert!(check["message"].as_str().unwrap().contains("Bash 5.2"));
+        }
+    }
+}
+
+#[test]
 fn ac6_exit_precedence_uses_unsupported_before_missing_codex() {
     let temp = TempDir::new().unwrap();
     let missing = temp.path().join("not-present");
