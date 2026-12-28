@@ -20,6 +20,10 @@ use hashai::{
 };
 use tempfile::TempDir;
 
+#[path = "support/ready_process.rs"]
+mod ready_process;
+use ready_process::assert_process_gone;
+
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN_STDIN: &str = "while IFS= read -r line || [ -n \"${line:-}\" ]; do :; done";
 static NEXT_FAKE: AtomicUsize = AtomicUsize::new(0);
@@ -102,44 +106,6 @@ fn wait_for_file(path: &Path, description: &str) {
         );
         thread::sleep(Duration::from_millis(5));
     }
-}
-
-fn assert_process_gone(pid: i32) {
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    loop {
-        if unsafe { libc::kill(pid, 0) } == -1 || process_is_zombie(pid) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "descendant {pid} survived process-group termination"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn process_is_zombie(pid: i32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            stat.rsplit_once(") ")
-                .map(|(_, state)| state.starts_with('Z'))
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_is_zombie(pid: i32) -> bool {
-    Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .is_some_and(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .trim_start()
-                .starts_with('Z')
-        })
 }
 
 #[test]
@@ -405,68 +371,48 @@ fn ac7_removes_private_temp_files_after_success_and_error() {
     }
 }
 
+// Keep the real deadline separate from the bounded observation of resources.
+// The parallel classification test above still exercises an uncoordinated 100ms run.
+fn run_with_ready_resources(temp: &TempDir, cancelled_case: bool) -> ready_process::Ready {
+    let cancelled = AtomicBool::new(false);
+    let mut task = request(ready_process::executable(), temp);
+    task.timeout = ready_process::PREP_BUDGET + Duration::from_secs(1);
+    let timeout = task.timeout;
+    let start = Instant::now();
+    let (result, ready) = thread::scope(|scope| {
+        let run = scope.spawn(|| CodexRunner::new().run(task, &cancelled));
+        let ready = ready_process::Ready::observe(temp.path(), start + ready_process::PREP_BUDGET);
+        // On setup failure stop the real runner and join it before failing.
+        if cancelled_case || ready.is_err() {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        (run.join().unwrap(), ready)
+    });
+    let ready = ready.unwrap_or_else(|e| panic!("fixture not ready: {e}; runner: {result:?}"));
+    let error = result.unwrap_err();
+    let expected = if cancelled_case {
+        ExitCode::Cancelled
+    } else {
+        assert!(start.elapsed() >= timeout, "runner returned before timeout");
+        ExitCode::Timeout
+    };
+    assert_eq!(error.exit_code(), expected as i32, "{error}");
+    ready
+}
+
 #[test]
 fn ac7_removes_private_temp_files_after_timeout_and_cancel() {
-    for cancelled_case in [false, true] {
+    for cancelled in [false, true] {
         let temp = TempDir::new().unwrap();
-        let paths = temp.path().join("paths");
-        let body = ["schema=''; out=''", "while [ \"$#\" -gt 0 ]; do case \"$1\" in --output-schema) schema=\"$2\"; shift 2;; --output-last-message) out=\"$2\"; shift 2;; *) shift;; esac; done", &format!("printf '%s\\n%s\\n' \"$schema\" \"$out\" > {}", paths.display()), "sleep 30"].join("\n");
-        let cancelled = AtomicBool::new(false);
-        let mut task = request(fake(&temp, &body), &temp);
-        task.timeout = Duration::from_millis(100);
-        let result = thread::scope(|scope| {
-            if cancelled_case {
-                scope.spawn(|| {
-                    wait_for_file(&paths, "temporary-file marker");
-                    cancelled.store(true, Ordering::SeqCst);
-                });
-            }
-            CodexRunner::new().run(task, &cancelled)
-        });
-        let error = result.unwrap_err();
-        assert_eq!(
-            error.exit_code(),
-            if cancelled_case {
-                ExitCode::Cancelled as i32
-            } else {
-                ExitCode::Timeout as i32
-            },
-            "unexpected timeout/cancel result: {}",
-            error
-        );
-        for path in fs::read_to_string(paths).unwrap().lines() {
-            assert!(
-                !Path::new(path).exists(),
-                "temporary file was retained: {path}"
-            );
-        }
+        run_with_ready_resources(&temp, cancelled).assert_files_removed();
     }
 }
 
 #[test]
 fn ac6_timeout_escalates_past_a_term_ignoring_descendant() {
     let temp = TempDir::new().unwrap();
-    let descendant = temp.path().join("descendant.pid");
-    let fake = fake(
-        &temp,
-        &format!(
-            "(trap '' TERM; exec sleep 30) & echo $! > {}; wait",
-            descendant.display()
-        ),
-    );
-    let mut task = request(fake, &temp);
-    task.timeout = Duration::from_millis(100);
-    let error = CodexRunner::new()
-        .run(task, &AtomicBool::new(false))
-        .unwrap_err();
-    assert_eq!(error.exit_code(), ExitCode::Timeout as i32);
-    wait_for_file(&descendant, "timeout descendant marker");
-    let pid = fs::read_to_string(descendant)
-        .unwrap()
-        .trim()
-        .parse::<i32>()
-        .unwrap();
-    assert_process_gone(pid);
+    let ready = run_with_ready_resources(&temp, false);
+    assert_process_gone(ready.descendant);
 }
 
 #[test]
