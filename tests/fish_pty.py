@@ -124,6 +124,10 @@ def maybe_release_progress(fd, data, progress):
     progress.extend(data)
     first = progress.find(PROGRESS_FRAMES[0])
     second = progress.find(PROGRESS_FRAMES[1], first + len(PROGRESS_FRAMES[0])) if first >= 0 else -1
+    # The timer-race case additionally waits for the running second timer;
+    # a marker from before frame two cannot satisfy that case.
+    if second >= 0 and os.environ.get("HASHAI_FISH_CANCEL_IN_TIMER") == "1":
+        if progress.find(b"__HASHAI_TIMER_ACTIVE__", second + len(PROGRESS_FRAMES[1])) < 0: return
     if second >= 0:
         if os.environ.get("HASHAI_PROGRESS_CANCEL") == "1": os.write(fd, b"\x03")
         with open(release, "xb"): pass
