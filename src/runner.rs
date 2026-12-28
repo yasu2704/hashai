@@ -457,6 +457,57 @@ mod tests {
     use super::*;
     use crate::ExitCode;
 
+    mod ready_process {
+        include!("../tests/support/ready_process.rs");
+    }
+
+    #[test]
+    fn short_deadline_terminates_ready_descendant_and_removes_both_files() {
+        for cancel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().to_owned();
+            let flag = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&flag);
+            let (tx, rx) = std::sync::mpsc::channel();
+            // run() starts its real 100ms deadline on return from spawn.
+            // Only hold this private test hook; never suspend the public runner.
+            let runner = CodexRunner::with_test_spawn(Arc::new(move |command| {
+                let mut child = command.spawn()?;
+                match ready_process::Ready::observe(
+                    &dir,
+                    Instant::now() + ready_process::PREP_BUDGET,
+                ) {
+                    Ok(ready) => {
+                        tx.send(ready).unwrap();
+                        hook_flag.store(cancel, Ordering::SeqCst);
+                        Ok(child)
+                    }
+                    Err(e) => {
+                        terminate_process_group(&mut child).map_err(io::Error::other)?;
+                        Err(e)
+                    }
+                }
+            }));
+            let request = RunRequest {
+                executable: ready_process::executable(),
+                prompt: "test".to_owned(),
+                current_dir: temp.path().to_owned(),
+                codex: CodexConfig::default(),
+                timeout: Duration::from_millis(100),
+            };
+            let error = runner.run(request, &flag).unwrap_err();
+            let ready = rx.try_recv().expect("no pre-deadline readiness evidence");
+            let expected = if cancel {
+                ExitCode::Cancelled
+            } else {
+                ExitCode::Timeout
+            };
+            assert_eq!(error.exit_code(), expected as i32, "{error}");
+            ready_process::assert_process_gone(ready.descendant);
+            ready.assert_files_removed();
+        }
+    }
+
     #[test]
     fn run_retries_busy_spawn_but_not_other_io_errors() {
         let temp = tempfile::tempdir().unwrap();
