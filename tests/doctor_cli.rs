@@ -575,6 +575,82 @@ fn live_keybinding_harness_uses_shell_specific_artifact_key_and_keymaps() {
 }
 
 #[test]
+fn fish_live_inspection_reports_only_confirmed_failure_stages() {
+    let temp = TempDir::new().unwrap();
+    let codex = fake_codex(&temp, capable_fake_body());
+    command(&temp, &codex)
+        .args(["integration", "install", "--shell", "fish"])
+        .assert()
+        .success();
+
+    let generic = "keybinding inspection could not run (Fish: child exited unsuccessfully)";
+    let record = "HASHAI_FISH_FAILURE:default";
+    for (action, expected) in [
+        ("exit 72".to_owned(), generic),
+        (
+            format!("echo {record}; exit 72"),
+            "keybinding inspection could not run (Fish: probe reported incomplete default-map query)",
+        ),
+        (
+            "echo HASHAI_FISH_FAILURE:insert; exit 73".to_owned(),
+            "keybinding inspection could not run (Fish: probe reported incomplete insert-map query)",
+        ),
+        (format!("echo {record}; exit 73"), generic),
+        (format!("echo {record}; echo {record}; exit 72"), generic),
+        (
+            format!("echo {record}; echo HASHAI_FISH_POST:owner,owner; exit 72"),
+            generic,
+        ),
+        (
+            "echo HASHAI_FISH_FAILURE:unknown; exit 72".to_owned(),
+            generic,
+        ),
+        (format!("printf %s {record}; exit 72"), generic),
+        (
+            format!("echo {record}; exit 0"),
+            "Fish keybinding inspection after startup was inconclusive",
+        ),
+        (
+            format!("echo {record}; kill -TERM $$"),
+            "keybinding inspection could not run (Fish: child terminated by signal)",
+        ),
+        (
+            format!("echo {record}; exec sleep 30"),
+            "keybinding inspection could not run (Fish: 1 s timeout)",
+        ),
+        (
+            format!("echo {record}; kill -INT \"$PPID\"; exec sleep 30"),
+            "keybinding inspection cancelled",
+        ),
+    ] {
+        let fish = fake_tool(
+            &temp,
+            "fixture-fish",
+            &format!(
+                "if [ \"$1\" = --version ]; then echo 'fish, version 4.2.1'; exit 0; fi\nprintf '%s\\n' PRIVATE_FIXTURE >&2\n{action}"
+            ),
+        );
+        let output = command(&temp, &codex)
+            .env("HASHAI_DOCTOR_FISH_BIN", fish)
+            .args(["doctor", "--live", "--format", "json", "--shell", "fish"])
+            .output()
+            .unwrap();
+        let cancelled = expected == "keybinding inspection cancelled";
+        assert_eq!(output.status.code(), Some(if cancelled { 7 } else { 0 }));
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("PRIVATE_FIXTURE"));
+        }
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let binding = &report["checks"][23];
+        assert_eq!(binding["id"], "keybinding");
+        assert_eq!(binding["status"], if cancelled { "FAIL" } else { "WARN" });
+        assert_eq!(binding["exit"], if cancelled { 7 } else { 0 });
+        assert_eq!(binding["message"], expected, "{action}");
+        assert_eq!(report["checks"][26]["message"], "loader-state");
+    }
+}
+
+#[test]
 fn live_probe_reports_typed_success_unauthenticated_and_model_unavailable_states() {
     let temp = TempDir::new().unwrap();
     let success = fake_codex(&temp, capable_fake_body());

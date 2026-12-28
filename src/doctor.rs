@@ -380,12 +380,12 @@ fn keymap_probe(shell: &Shell, config: &Config, cancelled: &AtomicBool) -> Check
         Shell::Auto => unreachable!(),
     };
     match bounded_interactive(&shell_executable(shell), &args, cancelled) {
-        Probe::Ok(output) if *shell == Shell::Fish => {
-            fish_keymap_result(&output, config.trigger_enabled)
-        }
-        Probe::Ok(output) => keymap_result(&output, config.trigger_enabled, *shell == Shell::Bash),
-        Probe::Cancelled => fail(7, "keybinding inspection cancelled"),
-        Probe::Missing | Probe::Failed(_) => warn("keybinding inspection could not run"),
+        Ok(output) if *shell == Shell::Fish => fish_keymap_result(&output, config.trigger_enabled),
+        Ok(output) => keymap_result(&output, config.trigger_enabled, *shell == Shell::Bash),
+        Err(InteractiveError::Cancelled) => fail(7, "keybinding inspection cancelled"),
+        #[cfg(unix)]
+        Err(error) if *shell == Shell::Fish => warn(error.fish_message()),
+        Err(_) => warn("keybinding inspection could not run"),
     }
 }
 
@@ -528,9 +528,18 @@ end
 # first prompt. Run all first-prompt hooks, even if the one-shot loader hook
 # is gone. Re-sourcing the loader here would overwrite the user's bindings.
 emit fish_prompt
-functions -q __hashai_fish_replace_buffer; or exit 1
-set -l d (__hashai_doctor_binding default "$argv[1]"); or exit 1
-set -l i (__hashai_doctor_binding insert "$argv[1]"); or exit 1
+functions -q __hashai_fish_replace_buffer; or begin
+    builtin printf '\nHASHAI_FISH_FAILURE:function\n'
+    exit 71
+end
+set -l d (__hashai_doctor_binding default "$argv[1]"); or begin
+    builtin printf '\nHASHAI_FISH_FAILURE:default\n'
+    exit 72
+end
+set -l i (__hashai_doctor_binding insert "$argv[1]"); or begin
+    builtin printf '\nHASHAI_FISH_FAILURE:insert\n'
+    exit 73
+end
 # Startup output (e.g. a terminal title) need not end with a newline.
 builtin printf '\nHASHAI_FISH_POST:%s,%s\n' "$d" "$i""#.to_owned(),
         Shell::Auto => unreachable!(),
@@ -693,10 +702,74 @@ fn codex_executable() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("codex"))
 }
 
+// Keep the PTY failure distinct from captured shell text. Only fixed messages
+// leave the diagnostic, and only the Fish keybinding check uses the detail.
+enum InteractiveError {
+    Cancelled,
+    #[cfg(unix)]
+    Pty,
+    #[cfg(unix)]
+    Spawn,
+    #[cfg(unix)]
+    Wait,
+    #[cfg(unix)]
+    Timeout,
+    #[cfg(unix)]
+    Child(std::process::ExitStatus, String),
+    #[cfg(not(unix))]
+    Unavailable,
+}
+
 #[cfg(unix)]
-fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool) -> Probe {
+impl InteractiveError {
+    fn fish_message(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "keybinding inspection cancelled",
+            Self::Pty => "keybinding inspection could not run (Fish: PTY setup failed)",
+            Self::Spawn => "keybinding inspection could not run (Fish: child spawn failed)",
+            Self::Wait => "keybinding inspection could not run (Fish: child wait failed)",
+            Self::Timeout => "keybinding inspection could not run (Fish: 1 s timeout)",
+            Self::Child(status, output) => match status.code() {
+                None => "keybinding inspection could not run (Fish: child terminated by signal)",
+                Some(code) => fish_child_message(code, output),
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fish_child_message(code: i32, output: &str) -> &'static str {
+    // Startup can emit anything. Require both a reserved exit and exactly one
+    // matching, newline-terminated record; never pass through its contents.
+    let mut records = output.split_inclusive('\n').filter(|line| {
+        line.starts_with("HASHAI_FISH_FAILURE:") || line.starts_with("HASHAI_FISH_POST:")
+    });
+    let record = records
+        .next()
+        .and_then(|line| line.strip_suffix('\n'))
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    match (code, record, records.next()) {
+        (71, Some("HASHAI_FISH_FAILURE:function"), None) => {
+            "keybinding inspection could not run (Fish: probe reported integration function unavailable)"
+        }
+        (72, Some("HASHAI_FISH_FAILURE:default"), None) => {
+            "keybinding inspection could not run (Fish: probe reported incomplete default-map query)"
+        }
+        (73, Some("HASHAI_FISH_FAILURE:insert"), None) => {
+            "keybinding inspection could not run (Fish: probe reported incomplete insert-map query)"
+        }
+        _ => "keybinding inspection could not run (Fish: child exited unsuccessfully)",
+    }
+}
+
+#[cfg(unix)]
+fn bounded_interactive(
+    program: &PathBuf,
+    args: &[&str],
+    cancelled: &AtomicBool,
+) -> Result<String, InteractiveError> {
     if cancelled.load(Ordering::SeqCst) {
-        return Probe::Cancelled;
+        return Err(InteractiveError::Cancelled);
     }
     let mut master = -1;
     let mut slave = -1;
@@ -710,7 +783,7 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
         )
     } != 0
     {
-        return Probe::Failed(String::new());
+        return Err(InteractiveError::Pty);
     }
     let duplicate = |fd| unsafe { libc::dup(fd) };
     let stdin = duplicate(slave);
@@ -726,7 +799,7 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
                 }
             }
         }
-        return Probe::Failed(String::new());
+        return Err(InteractiveError::Pty);
     }
     let (sender, receiver) = mpsc::sync_channel(1);
     let reader_stop = Arc::new(AtomicBool::new(false));
@@ -775,8 +848,7 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Probe::Missing,
-        Err(_) => return Probe::Failed(String::new()),
+        Err(_) => return Err(InteractiveError::Spawn),
     };
     drop(command);
     let started = Instant::now();
@@ -786,15 +858,15 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
             Ok(None) if cancelled.load(Ordering::SeqCst) => {
                 terminate_bounded_group(&mut child);
                 let _ = child.wait();
-                break Err(Probe::Cancelled);
+                break Err(InteractiveError::Cancelled);
             }
             Ok(None) if started.elapsed() >= Duration::from_secs(1) => {
                 terminate_bounded_group(&mut child);
                 let _ = child.wait();
-                break Err(Probe::Failed(String::new()));
+                break Err(InteractiveError::Timeout);
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break Err(Probe::Failed(String::new())),
+            Err(_) => break Err(InteractiveError::Wait),
         }
     };
     // The shell leader may successfully exit while a startup hook leaves a
@@ -809,15 +881,23 @@ fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool)
     let _ = reader.join();
     let output = String::from_utf8_lossy(&output).into_owned();
     match status {
-        Ok(status) if status.success() => Probe::Ok(output),
-        Ok(_) => Probe::Failed(output),
-        Err(probe) => probe,
+        Ok(status) if status.success() => Ok(output),
+        Ok(status) => Err(InteractiveError::Child(status, output)),
+        Err(error) => Err(error),
     }
 }
 
 #[cfg(not(unix))]
-fn bounded_interactive(program: &PathBuf, args: &[&str], cancelled: &AtomicBool) -> Probe {
-    bounded(program, args, cancelled)
+fn bounded_interactive(
+    program: &PathBuf,
+    args: &[&str],
+    cancelled: &AtomicBool,
+) -> Result<String, InteractiveError> {
+    match bounded(program, args, cancelled) {
+        Probe::Ok(output) => Ok(output),
+        Probe::Cancelled => Err(InteractiveError::Cancelled),
+        Probe::Missing | Probe::Failed(_) => Err(InteractiveError::Unavailable),
+    }
 }
 
 fn bounded(program: &PathBuf, args: &[&str], cancelled: &AtomicBool) -> Probe {
@@ -1100,6 +1180,27 @@ mod tests {
         let zsh = keymap_harness_script(&Shell::Zsh);
         assert!(zsh.contains("-M emacs") && zsh.contains("-M viins"));
         assert!(zsh.find("pre_emacs").unwrap() < zsh.find("source").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_parent_failures_have_distinct_fixed_messages() {
+        for (error, expected) in [
+            (
+                InteractiveError::Pty,
+                "keybinding inspection could not run (Fish: PTY setup failed)",
+            ),
+            (
+                InteractiveError::Spawn,
+                "keybinding inspection could not run (Fish: child spawn failed)",
+            ),
+            (
+                InteractiveError::Wait,
+                "keybinding inspection could not run (Fish: child wait failed)",
+            ),
+        ] {
+            assert_eq!(error.fish_message(), expected);
+        }
     }
 
     #[test]
@@ -1597,14 +1698,14 @@ bind() {
         let script = format!("sleep 30 & echo $! > {}; exit 0", marker.display());
         let cancelled = AtomicBool::new(false);
         let started = Instant::now();
-        assert!(matches!(
+        assert!(
             bounded_interactive(
                 &PathBuf::from("/bin/sh"),
                 &["-c", script.as_str()],
                 &cancelled
-            ),
-            Probe::Ok(_)
-        ));
+            )
+            .is_ok()
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
         let pid: i32 = std::fs::read_to_string(marker)
             .unwrap()
