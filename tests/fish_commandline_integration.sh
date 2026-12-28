@@ -68,7 +68,10 @@ command -v pgrep >/dev/null
 write_shell_contract_fake "$d/bin" fish
 printf '%s\n' '#!/usr/bin/env bash' "printf '%s' \$'# first natural language\\n日本語 😀 second line' >\"\$1\"" >"$d/editor"; chmod +x "$d/editor"
 run() { local mode=$1; local b=$2; local c=$3; local map=${4:-default}; local trigger=${5:-'# '}; local artifact=${6:-$a}; local setup_binding=; local mode_setup= length moves=; local -a progress_env=(); [[ ${7:-} == disabled ]] || setup_binding="bind -M $map \\cx __hashai_fish_replace_buffer"; [[ $map == insert ]] && mode_setup=$'fish_vi_key_bindings\nset -g fish_bind_mode insert'; length=$("$HASHAI_FISH_BIN" -c 'string length -- "$argv[1]"' -- "$b"); while (( length > c )); do moves+=$'\e[D'; ((length--)); done; : >"$d/request"; : >"$d/worker-trace"; : >"$d/worker-active-status"; : >"$d/worker-int-status"; : >"$d/worker-exit-status"; : >"$d/worker-state-leaks"; if [[ $mode == blocking || $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_RELEASE_FILE="$d/progress-release"); rm -f "$d/progress-release"; fi; if [[ $mode == interruptible ]]; then progress_env+=(HASHAI_PROGRESS_CANCEL=1 HASHAI_SIGNAL_FILE="$d/signal-relay"); : >"$d/signal-relay"; fi
-local setup_tag=READY__ widget_tag=READY__
+local setup_tag=READY__ widget_tag=READY__ capture_return=
+if [[ ${HASHAI_FISH_CANCEL_IN_TIMER:-} == 1 ]]; then
+    capture_return="jobs -p >'$d/jobs-at-return';"
+fi
 if [[ $mode == interruptible ]]; then
     setup_tag=SETUP_DONE__; widget_tag=WIDGET_DONE__
 fi
@@ -80,7 +83,7 @@ source '$artifact'
 bind -M default \\cx >'$d/binding.default'
 bind -M insert \\cx >'$d/binding.insert'
 functions -c __hashai_fish_replace_buffer __hashai_fish_real
-function __hashai_fish_replace_buffer; set -l raw (commandline --current-buffer | string collect -N); string match -rq '^(?<exposed>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$exposed" >'$d/exposed'; __hashai_fish_real; echo '__HASHAI_FISH_'$widget_tag >&2; end
+function __hashai_fish_replace_buffer; set -l raw (commandline --current-buffer | string collect -N); string match -rq '^(?<exposed>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$exposed" >'$d/exposed'; __hashai_fish_real; $capture_return echo '__HASHAI_FISH_'$widget_tag >&2; end
 # Ctrl-T is a subsequent readline operation. It captures the buffer and worker
 # state, then exits the PTY; the Bash assertions below verify cleanup.
 function __fish_capture; set -q __hashai_fish_worker_active; echo \$status >'$d/worker-active-status'; functions -q __hashai_fish_worker_int; echo \$status >'$d/worker-int-status'; functions -q __hashai_fish_worker_exit; echo \$status >'$d/worker-exit-status'; for worker_state in __hashai_fish_worker_active __hashai_fish_worker_status __hashai_fish_worker_pid __hashai_fish_int_relayed __hashai_fish_stdout_file __hashai_fish_stderr_file __hashai_fish_progress_cr __hashai_fish_progress_el; set -q \$worker_state; and echo \$worker_state; end >'$d/worker-state-leaks'; jobs -p >'$d/jobs'; set -l raw (commandline | string collect -N); string match -rq '^(?<captured>(?s:.*))\\n\\z' -- "\$raw"; printf %s "\$captured" >'$d/buffer'; commandline --cursor >'$d/cursor'; commandline -r exit; commandline -f execute; end
@@ -185,7 +188,35 @@ grep -F '__hashai_fish_replace_buffer' "$d/binding.default" "$d/binding.insert" 
 run multiline "$original" 5 default; printf '%s' "$HASHAI_CONTRACT_MULTILINE" >"$d/expected"; cmp "$d/expected" "$d/buffer"
 run noauto "$original" 5 default; test ! -e "$d/auto"
 # AC-1: the blocking fake is released only after two ordered suffix frames.
-run blocking "$original" 5 default
+# A real timer runs after the first frame, while the Core is still blocked.
+# A foreground timer would take terminal Ctrl-C instead of the Fish handler.
+# Observe the terminal from inside that timer, without delaying the PTY's
+# frame-driven input or replacing the timer's actual sleep.
+mkdir "$d/timer-probe"
+cat >"$d/timer-probe/sleep" <<'EOF'
+#!/bin/sh
+if [ "$1" = 0.1 ]; then
+    # Parent is the widget's Fish; the shared Core stub uses 0.02s ticks.
+    if [ "${HASHAI_FISH_CANCEL_IN_TIMER:-}" = 1 ] && [ -s "$HASHAI_TIMER_TRACE" ]; then
+        printf '__HASHAI_TIMER_ACTIVE__\n' >&2
+        # Start the real sleep only after the driver wrote Ctrl-C. If the
+        # fixture times out its private directory is removed.
+        while [ -d "$TMPDIR" ] && [ ! -e "$HASHAI_PROGRESS_RELEASE_FILE" ]; do
+            "$HASHAI_REAL_SLEEP" 0.01
+        done
+    fi
+    ps -o pgid= -o tpgid= -p "$PPID" >>"$HASHAI_TIMER_TRACE"
+fi
+exec "$HASHAI_REAL_SLEEP" "$@"
+EOF
+chmod +x "$d/timer-probe/sleep"
+HASHAI_REAL_SLEEP=$(command -p -v sleep) HASHAI_TIMER_TRACE="$d/timer-foreground" PATH="$d/timer-probe:$PATH" \
+    run blocking "$original" 5 default
+if ! awk 'NF != 2 || $1 != $2 { exit 1 } END { if (!NR) exit 1 }' "$d/timer-foreground"; then
+    printf 'Fish lost the foreground during a progress tick (Fish PGID, terminal PGID):\n' >&2
+    cat "$d/timer-foreground" >&2
+    exit 1
+fi
 test -e "$d/progress-release"
 printf '%s' "$HASHAI_CONTRACT_SUCCESS" >"$d/expected"
 cmp "$d/expected" "$d/buffer"
@@ -203,6 +234,18 @@ cmp "$d/expected" "$d/buffer"
 cmp <(printf '5\n') "$d/cursor"
 test "$(grep -c '^INT$' "$d/signal-relay")" -eq 1
 python3 -c 'import sys; data=open(sys.argv[1],"rb").read(); assert b"must not install cancelled output" not in open(sys.argv[2],"rb").read(); assert data.count(b"fake core cancelled")==1 and data.count(b"hashai: command generation failed; input preserved")==1, data' "$d/log" "$d/buffer"
+# Capture jobs immediately on widget return, not after the repaint/next key,
+# by which time a leaked 100ms timer may already have exited.
+HASHAI_FISH_CANCEL_IN_TIMER=1 HASHAI_REAL_SLEEP=$(command -p -v sleep) \
+    HASHAI_TIMER_TRACE="$d/cancel-timers" PATH="$d/timer-probe:$PATH" run interruptible "$original" 5 default
+test -f "$d/jobs-at-return"
+if [[ -s $d/jobs-at-return ]]; then
+    printf 'Fish job still active at widget return: %s\n' "$(cat "$d/jobs-at-return")" >&2
+    exit 1
+fi
+cmp "$d/expected" "$d/buffer"
+cmp <(printf '5\n') "$d/cursor"
+test "$(grep -c '^INT$' "$d/signal-relay")" -eq 1
 # Disabled generation does not install either editor-mode Ctrl-X binding;
 # literal Ctrl-X followed by the separate Ctrl-T capture leaves state intact
 # and never reaches the fake Core.

@@ -119,7 +119,16 @@ function __hashai_fish_replace_buffer
     set -l frame_index 1
     printf '\n%s%s%s generating…' "$progress_cr" "$progress_el" "$frames[$frame_index]" >&2
     while not set -q __hashai_fish_worker_status; and not set -q __hashai_fish_cancel_cleanup_done
-        sleep 0.1
+        # Keep Fish in the terminal foreground: its INT handler, not the
+        # spinner's sleep, must receive an editor Ctrl-C.
+        sleep 0.1 &
+        set -l timer $last_pid
+        # Ctrl-C can interrupt the wait before the timer has exited. Reap
+        # that same timer before returning to the editor or starting another.
+        while true
+            wait $timer
+            test $status -eq 130; or break
+        end
         set -q __hashai_fish_worker_status; and break
         set frame_index (math "$frame_index % "(count $frames)" + 1")
         printf '%s%s%s generating…' "$progress_cr" "$progress_el" "$frames[$frame_index]" >&2
