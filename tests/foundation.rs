@@ -27,7 +27,7 @@ fn ac2_generate_parses_every_supported_shell() {
     for shell in ["bash", "zsh", "fish"] {
         let cli = Cli::try_parse_from(["hashai", "generate", "--shell", shell, "find large files"])
             .unwrap();
-        assert!(matches!(cli.command, Command::Generate(_)));
+        assert!(matches!(cli.command, Some(Command::Generate(_))));
     }
 }
 
@@ -39,6 +39,7 @@ fn ac3_precedence_is_cli_then_environment_then_user_config_then_defaults() {
         keybinding: hashai::config::Keybinding::CtrlG,
         timeout_seconds: 11,
         shell: Shell::Zsh,
+        generation: Default::default(),
         codex: hashai::config::CodexConfig {
             model: "user-model".to_owned(),
             reasoning_effort: "minimal".to_owned(),
@@ -137,7 +138,8 @@ fn ac3_user_config_overrides_defaults_when_no_higher_source_is_present() {
 #[test]
 fn ac4_defaults_match_the_design() {
     let defaults = Config::default();
-    assert_eq!(defaults.codex.model, "gpt-5.6-luna");
+    assert!(defaults.codex.model.is_empty());
+    assert!(defaults.generation.selection().is_none());
     assert_eq!(defaults.codex.reasoning_effort, "low");
     assert_eq!(defaults.timeout_seconds, 30);
 }
@@ -189,6 +191,13 @@ fn ac6_generate_ignores_a_project_local_config_file() {
     )
     .unwrap();
     let config_home = tempfile::tempdir().unwrap();
+    let dir = config_home.path().join("hashai");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[generation]\nprovider = 'codex'\nmodel = 'fixture-model'\n",
+    )
+    .unwrap();
 
     AssertCommand::cargo_bin("hashai")
         .unwrap()
@@ -211,6 +220,13 @@ fn ac6_unrelated_non_unicode_environment_does_not_break_config_loading() {
     use std::os::unix::ffi::OsStringExt;
 
     let config_home = tempfile::tempdir().unwrap();
+    let dir = config_home.path().join("hashai");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[generation]\nprovider = 'codex'\nmodel = 'fixture-model'\n",
+    )
+    .unwrap();
     AssertCommand::cargo_bin("hashai")
         .unwrap()
         .env("XDG_CONFIG_HOME", config_home.path())
@@ -230,6 +246,13 @@ fn ac6_relevant_non_unicode_environment_is_a_controlled_argument_error() {
     use std::os::unix::ffi::OsStringExt;
 
     let config_home = tempfile::tempdir().unwrap();
+    let dir = config_home.path().join("hashai");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[generation]\nprovider = 'codex'\nmodel = 'fixture-model'\n",
+    )
+    .unwrap();
     AssertCommand::cargo_bin("hashai")
         .unwrap()
         .env("XDG_CONFIG_HOME", config_home.path())
@@ -285,6 +308,7 @@ fn user_config() -> Config {
         keybinding: hashai::config::Keybinding::CtrlG,
         timeout_seconds: 11,
         shell: Shell::Zsh,
+        generation: Default::default(),
         codex: hashai::config::CodexConfig {
             model: "user-model".to_owned(),
             reasoning_effort: "minimal".to_owned(),

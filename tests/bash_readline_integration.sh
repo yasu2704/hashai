@@ -220,7 +220,8 @@ grep -F 'generating…' "$test_dir/dispatch.log" >/dev/null
 
 # AC-6: literal Ctrl-C reaches the foreground worker exactly once; the prompt
 # survives and the original editor state is restored for the next binding.
-mkdir "$test_dir/cancel-tmp"
+mkdir -p "$test_dir/cancel-tmp" "$test_dir/config/hashai"
+printf "[generation]\nprovider = 'codex'\nmodel = 'fixture-model'\n" >"$test_dir/config/hashai/config.toml"
 rm -f "$test_dir/dispatch-result"
 readarray -t files < <(run_binding_dispatch "$artifact" interruptible '@@ dispatch 日本語 😀' 5 '@@ ')
 printf '%s\n%s\n' '@@ dispatch 日本語 😀' 5 >"$test_dir/expected-cancelled"

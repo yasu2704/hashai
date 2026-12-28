@@ -9,11 +9,13 @@ use clap::{Parser, error::ErrorKind};
 use hashai::{
     HashaiError,
     cli::{Cli, Command, ConfigCommand, DoctorArgs, IntegrationCommand, IntegrationOverrideArgs},
-    config::{ConfigOverrides, ConfigSources},
+    config::{ConfigOverrides, ConfigSources, Provider},
+    credentials::load_openai_key,
     integration::{IntegrationManager, WriteOutcome},
-    platform,
+    openai, platform,
     prompt::{EnvironmentInfo, PromptInput, build_prompt},
     runner::{CodexRunner, RunRequest},
+    setup,
 };
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -114,12 +116,14 @@ fn run() -> Result<(), HashaiError> {
         Err(error) => return Err(HashaiError::ArgumentOrConfig(error.to_string())),
     };
     match cli.command {
-        Command::Generate(args) => run_generate(args),
-        Command::Integration(args) => run_integration(args.command),
-        Command::Config(args) => match args.command {
+        None => setup::bare(&codex_executable(), &CANCELLED),
+        Some(Command::Setup) => setup::run(&codex_executable(), &CANCELLED),
+        Some(Command::Generate(args)) => run_generate(args),
+        Some(Command::Integration(args)) => run_integration(args.command),
+        Some(Command::Config(args)) => match args.command {
             ConfigCommand::Show(args) => run_config_show(args),
         },
-        Command::Doctor(args) => run_doctor(args),
+        Some(Command::Doctor(args)) => run_doctor(args),
     }
 }
 
@@ -173,35 +177,88 @@ fn run_generate(args: hashai::cli::GenerateArgs) -> Result<(), HashaiError> {
 
     let config = ConfigSources::from_system(ConfigOverrides {
         shell: args.shell,
-        model: args.model,
-        reasoning_effort: args.reasoning_effort,
+        reasoning_effort: args.reasoning_effort.clone(),
         timeout_seconds: args.timeout_seconds,
         ..ConfigOverrides::default()
     })?;
     let shell = config
         .shell
         .resolve(std::env::var("SHELL").ok().as_deref())?;
-    let environment = detected_environment();
-    platform::validate(&environment.os, shell.as_str())?;
-    let current_dir = std::env::current_dir()?;
-    let prompt = build_prompt(&PromptInput {
-        request: args.request,
-        shell,
-        current_dir: current_dir.clone(),
-        environment,
-        extra_instructions: config.prompt.extra_instructions,
+    let environment = apply_test_os_override(EnvironmentInfo {
+        os: std::env::consts::OS.to_owned(),
+        architecture: std::env::consts::ARCH.to_owned(),
+        distribution_or_version: None,
     });
-
-    let generation = CodexRunner::new().run(
-        RunRequest {
-            executable: codex_executable(),
-            prompt,
-            current_dir,
-            codex: config.codex,
-            timeout: Duration::from_secs(config.timeout_seconds),
-        },
-        &CANCELLED,
-    )?;
+    platform::validate(&environment.os, shell.as_str())?;
+    let (provider, model) = config
+        .generation
+        .selection()
+        .ok_or_else(|| HashaiError::ArgumentOrConfig(setup::SETUP_REQUIRED.to_owned()))?;
+    if args
+        .model
+        .as_deref()
+        .is_some_and(|requested| requested != model)
+    {
+        return Err(HashaiError::ArgumentOrConfig(
+            "model changes require `hashai setup`".to_owned(),
+        ));
+    }
+    let timeout = Duration::from_secs(config.timeout_seconds);
+    let generation = match provider {
+        Provider::Codex => {
+            let current_dir = std::env::current_dir()?;
+            let prompt = build_prompt(&PromptInput {
+                request: args.request,
+                shell,
+                current_dir: current_dir.clone(),
+                environment: EnvironmentInfo {
+                    distribution_or_version: detected_os_detail(),
+                    ..environment
+                },
+                extra_instructions: config.prompt.extra_instructions,
+            });
+            let mut codex = config.codex;
+            codex.model = model.to_owned();
+            CodexRunner::new().run(
+                RunRequest {
+                    executable: codex_executable(),
+                    prompt,
+                    current_dir,
+                    codex,
+                    timeout,
+                },
+                &CANCELLED,
+            )?
+        }
+        Provider::Openai => {
+            if args.reasoning_effort.is_some() {
+                return Err(HashaiError::ArgumentOrConfig(
+                    "--reasoning-effort is only supported by Codex CLI".to_owned(),
+                ));
+            }
+            let key = load_openai_key()?.ok_or_else(|| {
+                HashaiError::Unauthenticated(
+                    "no OpenAI API key is saved; run `hashai setup`".to_owned(),
+                )
+            })?;
+            openai::generate(
+                &key,
+                openai::GenerateRequest {
+                    model,
+                    os: &environment.os,
+                    shell: shell.as_str(),
+                    request: &args.request,
+                    timeout,
+                },
+                &CANCELLED,
+            )?
+        }
+    };
+    if CANCELLED.load(Ordering::SeqCst) {
+        return Err(HashaiError::Cancelled(
+            "generation was cancelled".to_owned(),
+        ));
+    }
     let risk = hashai::risk::combine(generation.risk, hashai::risk::analyze(&generation.command));
     match risk {
         hashai::runner::Risk::Safe => {}
@@ -234,6 +291,15 @@ fn run_config_show(args: hashai::cli::ConfigShowArgs) -> Result<(), HashaiError>
         trigger_enabled: args.disable_trigger.then_some(false),
         ..ConfigOverrides::default()
     })?;
+    println!(
+        "generation.provider = {}\ngeneration.model = {}",
+        config
+            .generation
+            .provider
+            .map(Provider::as_str)
+            .unwrap_or("<unset>"),
+        config.generation.model.as_deref().unwrap_or("<unset>"),
+    );
     println!(
         "trigger = {:?}\ntrigger_enabled = {}\nkeybinding = {:?}\nprompt.extra_instructions = {}",
         config.trigger,

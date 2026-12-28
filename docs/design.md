@@ -349,6 +349,15 @@ truncating `>` / `>|` はdangerous（fd duplicateと`/dev/null`は除く）。`r
 
 ## 12. 設定
 
+初回は端末で `hashai` または `hashai setup` を起動し、方式とモデルを番号で選ぶ。既定の方式・モデルはない。旧設定のシェル設定は引き継ぐが、生成方式は明示的に選び直す。空入力・キャンセルでは選択を確定しない。Ctrl+G・非対話実行が未設定なら元の入力を保持し、標準エラーでセットアップを案内する。
+
+- **Codex CLI**: インストール・既存ログインが必要。設定時は App Server のモデル一覧を問い合わせる。
+- **OpenAI API**: Codex CLI は不要。キーを画面に表示せず受け取り、候補の取得にのみ一覧APIへ送る。候補の表示は生成権限や構造化出力の成功を保証しない。設定時の試験生成や、別方式・モデルへの自動切替はしない。実APIでの互換性は別途確認する。
+- 設定は Linux の `$XDG_CONFIG_HOME/hashai/config.toml`（未指定時 `~/.config/hashai/config.toml`）、macOS の `~/Library/Application Support/com.yasu2704.hashai/config.toml`。OpenAIキーは確認後、同じディレクトリの `credentials.toml` に 0600 の平文で保存する。同期・共有・バックアップ対象に含めない。差し替え・ローカル削除は `hashai setup` から。OpenAI方式を使用中は、Codex CLI方式へ切り替えてから削除する。削除してもプロバイダーでの失効やバックアップ消去にはならない。
+- 直結生成で送るのは入力文・OS種別・シェルで、作業パスやファイルを自動で添付しない。課金は利用者の OpenAI API アカウントに発生し得る。API の保存を抑制する設定を使うが、データ保持ゼロや取消による課金・処理の停止は保証しない。
+
+以下は関連する任意設定の例。方式・モデルはウィザードで保存する。
+
 設定候補:
 
 ```toml
@@ -357,20 +366,19 @@ trigger_enabled = true
 keybinding = "ctrl-g"
 shell = "auto"
 timeout_seconds = 30
-context = "minimal"
 [codex]
-model = "gpt-5.6-luna"
 reasoning_effort = "low"
 
 [prompt]
 extra_instructions = "Prefer rg over grep when available."
 ```
 
-優先順位は、CLI引数、環境変数、ユーザー設定、組み込みデフォルトの順とする。editor integration の一過性の上書きは `integration install` と `integration update`、`config show` の `--trigger`、`--keybinding`、`--disable-trigger` で指定できる。`--trigger` と `--disable-trigger` は同時に指定できない。環境変数は `HASHAI_TRIGGER`（互換）、`HASHAI_TRIGGER_ENABLED=true|false`、`HASHAI_KEYBINDING=ctrl-g|ctrl-x` を使用する。install artifactでは有効時に限り `HASHAI_TRIGGER` を実行時互換上書きとして読むが、keybinding はinstall/update時に固定する。初期リリースでは未信頼リポジトリから挙動を変更されないよう、プロジェクト設定を読み込まない。`prompt.extra_instructions` はユーザー設定でのみ指定できる。`review` と `dangerous` の警告は無効化できない。APIキーをhashai自身の設定ファイルへ保存せず、Codex CLIの認証を利用する。
+優先順位は、CLI引数、環境変数、ユーザー設定、組み込みデフォルトの順とする。editor integration の一過性の上書きは `integration install` と `integration update`、`config show` の `--trigger`、`--keybinding`、`--disable-trigger` で指定できる。`--trigger` と `--disable-trigger` は同時に指定できない。環境変数は `HASHAI_TRIGGER`（互換）、`HASHAI_TRIGGER_ENABLED=true|false`、`HASHAI_KEYBINDING=ctrl-g|ctrl-x` を使用する。install artifactでは有効時に限り `HASHAI_TRIGGER` を実行時互換上書きとして読むが、keybinding はinstall/update時に固定する。初期リリースでは未信頼リポジトリから挙動を変更されないよう、プロジェクト設定を読み込まない。`prompt.extra_instructions` はユーザー設定でのみ指定できる。`review` と `dangerous` の警告は無効化できない。Codex CLI方式は既存認証を利用する。
 
 ## 13. CLI案
 
 ```text
+hashai setup
 hashai generate <natural-language>
 hashai integration install <bash|zsh|fish>
 hashai integration uninstall <bash|zsh|fish>
@@ -504,7 +512,7 @@ Bash/Zshではartifactをsourceする。Fishでは通常のconf.dローダーと
 
 - Coreの実装言語はRustとする。単一バイナリ、起動速度、型による出力検証、Bash・Zsh・Fish向け統合ファイルの生成に適しているためである。
 - Codexのモデルと推論強度はhashaiの設定で変更可能にする。
-- デフォルトモデルは `gpt-5.6-luna` とする。短いコマンド生成を高頻度かつ低コストで実行する用途に合うためである。
+- 生成方式とモデルのデフォルトは設定しない。
 - デフォルト推論強度は `low` とする。Codex CLIで選択できる最小の `minimal` よりも、クォート、パイプライン、OS・シェル差、危険度判定を考慮する余地を持たせつつ、対話プロンプトで重要な低遅延性を優先する。
 - `minimal` は低遅延を最優先する利用者向けの設定値として許可する。ただしデフォルトへ変更する場合は、代表的な入力について `low` と生成品質、危険度判定、レイテンシを比較して判断する。
 - モデルの危険度判定をローカル解析で補正し、両者の高い方を最終的な危険度とする。ローカル解析は警告のための補助であり、安全性を保証するものではない。

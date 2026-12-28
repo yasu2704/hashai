@@ -23,7 +23,7 @@ use std::os::{
 use serde::Serialize;
 
 use crate::{
-    config::{Config, Shell},
+    config::{Config, Provider, Shell},
     integration::{IntegrationInspection, IntegrationManager, OwnershipState},
     runner::{CodexRunner, RunRequest},
 };
@@ -150,45 +150,53 @@ pub fn run(
     ));
 
     let codex = codex_executable();
-    let version = bounded(&codex, &["--version"], cancelled);
-    let present =
-        matches!(version, Probe::Ok(ref text) if normalized_codex_version(text).is_some());
-    let version_exit = if matches!(version, Probe::Missing) {
-        3
+    if config.generation.provider == Some(Provider::Openai) {
+        for id in &IDS[3..23] {
+            checks.push(named(
+                id,
+                warn("not checked in OpenAI API mode; no provider request was made"),
+            ));
+        }
     } else {
-        1
-    };
-    checks.push(named(
-        "codex.command",
-        match version {
-            Probe::Ok(ref text) if normalized_codex_version(text).is_some() => {
-                pass("Codex CLI is available")
-            }
-            Probe::Ok(_) => fail(1, "Codex CLI version is malformed"),
-            Probe::Missing => fail(3, "Codex CLI is missing"),
-            Probe::Cancelled => fail(7, "Codex CLI inspection cancelled"),
-            Probe::Failed(_) => fail(1, "Codex CLI could not be inspected"),
-        },
-    ));
-    checks.push(named(
-        "codex.version",
-        if present {
-            pass("Codex version is readable")
+        let version = bounded(&codex, &["--version"], cancelled);
+        let present =
+            matches!(version, Probe::Ok(ref text) if normalized_codex_version(text).is_some());
+        let version_exit = if matches!(version, Probe::Missing) {
+            3
         } else {
-            fail(version_exit, "Codex version is unavailable")
-        },
-    ));
-    let help = if present {
-        bounded(&codex, &["exec", "--help"], cancelled)
-    } else {
-        Probe::Missing
-    };
-    let help_text = match &help {
-        Probe::Ok(text) => text.as_str(),
-        _ => "",
-    };
-    for (id, needle, live_only) in capabilities() {
+            1
+        };
         checks.push(named(
+            "codex.command",
+            match version {
+                Probe::Ok(ref text) if normalized_codex_version(text).is_some() => {
+                    pass("Codex CLI is available")
+                }
+                Probe::Ok(_) => fail(1, "Codex CLI version is malformed"),
+                Probe::Missing => fail(3, "Codex CLI is missing"),
+                Probe::Cancelled => fail(7, "Codex CLI inspection cancelled"),
+                Probe::Failed(_) => fail(1, "Codex CLI could not be inspected"),
+            },
+        ));
+        checks.push(named(
+            "codex.version",
+            if present {
+                pass("Codex version is readable")
+            } else {
+                fail(version_exit, "Codex version is unavailable")
+            },
+        ));
+        let help = if present {
+            bounded(&codex, &["exec", "--help"], cancelled)
+        } else {
+            Probe::Missing
+        };
+        let help_text = match &help {
+            Probe::Ok(text) => text.as_str(),
+            _ => "",
+        };
+        for (id, needle, live_only) in capabilities() {
+            checks.push(named(
             id,
             if live_only {
                 warn("requires strict behavioral verification; live invocation alone is insufficient")
@@ -200,12 +208,13 @@ pub fn run(
                 fail(1, "required Codex capability missing")
             },
         ));
+        }
+        checks.push(named("auth", static_auth(&codex, cancelled)));
+        checks.push(named(
+            "model_reasoning",
+            warn("model and reasoning availability requires --live"),
+        ));
     }
-    checks.push(named("auth", static_auth(&codex, cancelled)));
-    checks.push(named(
-        "model_reasoning",
-        warn("model and reasoning availability requires --live"),
-    ));
     let keybinding = if live {
         keymap_probe(&shell, config, cancelled)
     } else {
@@ -225,10 +234,15 @@ pub fn run(
         "outside_git_repository",
         pass("doctor uses no Git repository state"),
     ));
-    let live_result = if live {
-        live_probe(config, codex, cancelled, &mut checks)
-    } else {
-        warn("live probe was not requested")
+    let live_result = match (live, config.generation.selection()) {
+        (true, Some((Provider::Codex, model))) => {
+            live_probe(config, model, codex, cancelled, &mut checks)
+        }
+        (true, Some((Provider::Openai, _))) => warn("OpenAI API is not contacted by doctor"),
+        (true, None) => {
+            warn("no generation provider/model selected; no live generation probe was made")
+        }
+        (false, _) => warn("live probe was not requested"),
     };
     checks.push(named("live_probe", live_result));
     debug_assert_eq!(checks.iter().map(|check| check.id).collect::<Vec<_>>(), IDS);
@@ -290,6 +304,7 @@ fn static_auth(codex: &PathBuf, cancelled: &AtomicBool) -> Check {
 
 fn live_probe(
     config: &Config,
+    model: &str,
     codex: PathBuf,
     cancelled: &AtomicBool,
     checks: &mut [Check],
@@ -299,7 +314,10 @@ fn live_probe(
             executable: codex,
             prompt: "Return a harmless shell command in the required JSON schema.".to_owned(),
             current_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            codex: config.codex.clone(),
+            codex: crate::config::CodexConfig {
+                model: model.to_owned(),
+                ..config.codex.clone()
+            },
             timeout: Duration::from_secs(config.timeout_seconds),
         },
         cancelled,

@@ -31,6 +31,13 @@ fn command(temp: &TempDir, codex: &Path) -> Command {
         "[ \"${1:-}\" = --version ] && { echo 'GNU bash, version 5.2.0'; exit 0; }; exit 1",
     );
     let root = temp.path().canonicalize().unwrap();
+    let config = root.join("config/hashai");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[generation]\nprovider = 'codex'\nmodel = 'model-canary'\n",
+    )
+    .unwrap();
     let mut command = Command::cargo_bin("hashai").unwrap();
     command
         .current_dir(&root)
@@ -379,7 +386,6 @@ esac"#,
     fs::create_dir(&outside).unwrap();
     let output = command(&temp, &fake)
         .current_dir(&outside)
-        .env("HASHAI_CODEX_MODEL", "model-canary")
         .env("HASHAI_CODEX_REASONING_EFFORT", "reasoning-canary")
         .args(["doctor", "--live", "--format", "json", "--shell", "bash"])
         .output()
