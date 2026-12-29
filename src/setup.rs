@@ -12,7 +12,7 @@ use crate::{
     HashaiError,
     config::{Provider, parse_user_config, user_config_path},
     credentials::{
-        CONFIG, CREDENTIALS, ConfigDir, MAX_KEY, key_contents, load_openai_key, valid_key,
+        CONFIG, CREDENTIALS, ConfigDir, MAX_KEY, key_contents, load_openai_key_at, valid_key,
     },
     discovery::{codex_models, poll},
     openai,
@@ -31,7 +31,15 @@ pub fn interactive() -> bool {
 
 pub fn bare(executable: &Path, cancelled: &AtomicBool) -> Result<(), HashaiError> {
     let path = user_config_path()?;
-    let settings = snapshot(&path, false)?;
+    if !configured(&path)? {
+        return run(executable, cancelled);
+    }
+    println!("hashai is configured. Use `hashai generate -- <request>` or `hashai setup`.");
+    Ok(())
+}
+
+fn configured(path: &Path) -> Result<bool, HashaiError> {
+    let settings = snapshot(path, false)?;
     let config = settings
         .config
         .as_deref()
@@ -40,18 +48,13 @@ pub fn bare(executable: &Path, cancelled: &AtomicBool) -> Result<(), HashaiError
     let selection = config
         .as_ref()
         .and_then(|config| config.generation.selection());
-    let ready = match selection {
+    Ok(match selection {
         Some((Provider::Codex, _)) => true,
         Some((Provider::Openai, model)) => {
-            openai::is_candidate(model) && load_openai_key()?.is_some()
+            load_openai_key_at(path)?.is_some_and(|key| !model.contains(&key))
         }
         None => false,
-    };
-    if !ready {
-        return run(executable, cancelled);
-    }
-    println!("hashai is configured. Use `hashai generate -- <request>` or `hashai setup`.");
-    Ok(())
+    })
 }
 
 pub fn run(executable: &Path, cancelled: &AtomicBool) -> Result<(), HashaiError> {
@@ -112,7 +115,7 @@ fn wizard(
     path: &Path,
     cancelled: &AtomicBool,
     codex_list: impl FnOnce(Duration, &AtomicBool) -> Result<Vec<String>, HashaiError>,
-    api_list: impl FnOnce(&str, Duration, &AtomicBool) -> Result<Vec<String>, HashaiError>,
+    api_list: impl FnOnce(&str, Duration, &AtomicBool) -> Result<Vec<openai::Model>, HashaiError>,
 ) -> Result<(), HashaiError> {
     let existing = snapshot(path, true)?;
     let config = existing
@@ -148,9 +151,14 @@ fn wizard(
         ui.say("Stored OpenAI key removed. Generation settings were not changed.\n")?;
         return Ok(());
     }
-    let (provider, models, key) = if selected == 1 {
+    let (provider, model, key) = if selected == 1 {
         ui.say("Reading the local Codex CLI account status and model list. No login or generation requested.\n")?;
-        (Provider::Codex, codex_list(timeout, cancelled)?, None)
+        let models = codex_list(timeout, cancelled)?;
+        for (index, model) in models.iter().enumerate() {
+            ui.say(&format!("  {}. {model}\n", index + 1))?;
+        }
+        let index = choose(ui, "Model number: ", models.len(), cancelled)? - 1;
+        (Provider::Codex, models[index].clone(), None)
     } else {
         ui.say("The key is sent to https://api.openai.com/v1/models to list candidates. No generation is requested. The key is not saved before confirmation.\n")?;
         let key = ui.input("OpenAI API key (hidden; Ctrl+C cancels): ", true, cancelled)?;
@@ -163,13 +171,10 @@ fn wizard(
             ));
         }
         let models = api_list(&key, timeout, cancelled)?;
-        ui.say("Documentation-based candidates available in the listing; generation access is not verified.\n")?;
-        (Provider::Openai, models, Some(key))
+        ui.say("Listed models may not support generation or structured output for this key.\n")?;
+        let model = choose_openai_model(ui, &models, cancelled)?;
+        (Provider::Openai, model, Some(key))
     };
-    for (index, model) in models.iter().enumerate() {
-        ui.say(&format!("  {}. {model}\n", index + 1))?;
-    }
-    let model = &models[choose(ui, "Model number: ", models.len(), cancelled)? - 1];
     ui.say(&format!(
         "Save {} / {} in {}\n",
         provider.as_str(),
@@ -198,7 +203,7 @@ fn wizard(
                 "provider".to_owned(),
                 toml::Value::String(provider.as_str().to_owned()),
             ),
-            ("model".to_owned(), toml::Value::String(model.clone())),
+            ("model".to_owned(), toml::Value::String(model)),
         ])),
     );
     let config_bytes = toml::to_string(&document).map_err(|_| {
@@ -267,6 +272,45 @@ fn choose(
             return Ok(number);
         }
         ui.say("Enter a listed number explicitly, or q to cancel.\n")?;
+    }
+}
+
+fn choose_openai_model(
+    ui: &mut impl Ui,
+    models: &[openai::Model],
+    cancelled: &AtomicBool,
+) -> Result<String, HashaiError> {
+    let mut filter = String::new();
+    loop {
+        check(cancelled)?;
+        let shown: Vec<_> = models
+            .iter()
+            .filter(|model| model.id.to_ascii_lowercase().contains(&filter))
+            .collect();
+        if shown.is_empty() {
+            ui.say("No match. Enter / to show all models.\n")?;
+        }
+        for (index, model) in shown.iter().enumerate() {
+            let annotation = model
+                .shutdown_date
+                .as_ref()
+                .map_or_else(String::new, |date| format!(" (shutdown: {date})"));
+            ui.say(&format!("  {}. {}{annotation}\n", index + 1, model.id))?;
+        }
+        let answer = ui.input("Model number, /search, or q: ", false, cancelled)?;
+        let answer = answer.trim();
+        if answer == "q" {
+            return Err(cancelled_error());
+        }
+        if let Some(query) = answer.strip_prefix('/') {
+            filter = query.trim().to_ascii_lowercase();
+        } else if let Ok(number) = answer.parse::<usize>()
+            && let Some(model) = number.checked_sub(1).and_then(|index| shown.get(index))
+        {
+            return Ok(model.id.clone());
+        } else {
+            ui.say("Enter a listed number, /search, or q.\n")?;
+        }
     }
 }
 
@@ -446,7 +490,7 @@ mod tests {
         fs::write(&config, "trigger = '!! '\n").unwrap();
         for (confirmation, saved) in [("n", false), ("yes", true)] {
             let mut ui = Script {
-                entries: VecDeque::from(["2", "mock-key", "1", confirmation]),
+                entries: VecDeque::from(["2", "mock-key", "/new", "1", confirmation]),
                 shown: String::new(),
                 hidden_input_count: 0,
             };
@@ -457,7 +501,7 @@ mod tests {
                 |_, _| panic!("unexpected Codex discovery"),
                 |key, _, _| {
                     assert_eq!(key, "mock-key");
-                    Ok(vec!["gpt-5.4-mini".to_owned()])
+                    openai::tests::mock_setup_catalog(key)
                 },
             );
             assert_eq!(result.is_ok(), saved);
@@ -473,15 +517,55 @@ mod tests {
                 );
                 assert_eq!(
                     parse_user_config(&settings).unwrap().generation.selection(),
-                    Some((Provider::Openai, "gpt-5.4-mini"))
+                    Some((Provider::Openai, "fixture-new-model"))
                 );
                 assert!(!settings.contains("mock-key"));
+                assert!(configured(&config).unwrap());
+                let parsed = parse_user_config(&settings).unwrap();
+                let (_, model) = parsed.generation.selection().unwrap();
+                let key = load_openai_key_at(&config).unwrap().unwrap();
+                openai::tests::assert_mock_generation(&key, model);
             } else {
                 assert_eq!(settings, "trigger = '!! '\n");
             }
             assert_eq!(parse_user_config(&settings).unwrap().trigger, "!! ");
         }
     }
+    #[test]
+    fn listing_error_does_not_replace_existing_setup() {
+        let fixture = std::env::var_os("HASHAI_WIZARD_TEST_TMPDIR")
+            .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
+            .unwrap();
+        let config = fixture.path().canonicalize().unwrap().join("config.toml");
+        let settings = "[generation]\nprovider = 'openai'\nmodel = 'fixture-saved-model'\n";
+        std::fs::write(&config, settings).unwrap();
+        let stored = key_contents("fixture-old-key".to_owned()).unwrap();
+        ConfigDir::open(&config, false)
+            .unwrap()
+            .unwrap()
+            .replace(CREDENTIALS, stored.as_bytes())
+            .unwrap();
+        let mut ui = Script {
+            entries: VecDeque::from(["2", "fixture-new-key"]),
+            shown: String::new(),
+            hidden_input_count: 0,
+        };
+        let result = wizard(
+            &mut ui,
+            &config,
+            &AtomicBool::new(false),
+            |_, _| panic!("unexpected Codex discovery"),
+            |_, _, _| Err(HashaiError::Unauthenticated("listing rejected".to_owned())),
+        );
+        assert!(result.is_err());
+        assert!(!ui.shown.contains("fixture-new-key"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), settings);
+        assert_eq!(
+            std::fs::read_to_string(config.with_file_name("credentials.toml")).unwrap(),
+            stored
+        );
+    }
+
     #[test]
     fn removal_rejects_active_openai_and_allows_codex_without_changing_config() {
         let fixture = std::env::var_os("HASHAI_WIZARD_TEST_TMPDIR")

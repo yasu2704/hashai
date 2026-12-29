@@ -38,7 +38,11 @@ pub(crate) fn valid_key(key: &str) -> bool {
 }
 
 pub fn load_openai_key() -> Result<Option<String>, HashaiError> {
-    let Some(dir) = ConfigDir::open(&user_config_path()?, false)? else {
+    load_openai_key_at(&user_config_path()?)
+}
+
+pub(crate) fn load_openai_key_at(path: &Path) -> Result<Option<String>, HashaiError> {
+    let Some(dir) = ConfigDir::open(path, false)? else {
         return Ok(None);
     };
     let Some(contents) = dir.read(CREDENTIALS)? else {

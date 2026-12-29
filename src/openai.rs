@@ -25,14 +25,6 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_PAGES: usize = 12;
 const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 
-// Documented for Responses + Structured Outputs; not yet smoke-tested with
-// a real key in hashai. Keep exact IDs, not prefix or modality heuristics.
-const CANDIDATES: &[&str] = &["gpt-5.4-mini", "gpt-5.4-nano"];
-
-pub fn is_candidate(model: &str) -> bool {
-    CANDIDATES.contains(&model)
-}
-
 enum Request {
     List { after: Option<String> },
     Generate(Value),
@@ -236,16 +228,55 @@ struct ModelsPage {
     last_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Model {
-    id: String,
+#[derive(Debug, Deserialize)]
+pub(crate) struct Model {
+    pub(crate) id: String,
+    #[serde(default, deserialize_with = "optional_shutdown_date")]
+    pub(crate) shutdown_date: Option<String>,
 }
 
-pub fn list_models(
+fn optional_shutdown_date<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(de)?;
+    Ok(value
+        .as_str()
+        .filter(|date| valid_date(date))
+        .map(str::to_owned))
+}
+
+fn valid_date(date: &str) -> bool {
+    let b = date.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let year: u32 = date[..4].parse().unwrap();
+    let month: u32 = date[5..7].parse().unwrap();
+    let day: u32 = date[8..].parse().unwrap();
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&day)
+}
+
+pub(crate) fn list_models(
     key: &str,
     timeout: Duration,
     cancelled: &AtomicBool,
-) -> Result<Vec<String>, HashaiError> {
+) -> Result<Vec<Model>, HashaiError> {
     list(&Https, key, timeout, cancelled)
 }
 
@@ -254,7 +285,7 @@ fn list(
     key: &str,
     timeout: Duration,
     cancelled: &AtomicBool,
-) -> Result<Vec<String>, HashaiError> {
+) -> Result<Vec<Model>, HashaiError> {
     if !valid_key(key) {
         return Err(HashaiError::ArgumentOrConfig(
             "invalid OpenAI key".to_owned(),
@@ -264,6 +295,7 @@ fn list(
     let mut after = None;
     let mut seen = std::collections::HashSet::new();
     let mut models = Vec::new();
+    let mut model_ids = std::collections::HashSet::new();
     for _ in 0..MAX_PAGES {
         check_cancelled(cancelled)?;
         let remaining = timeout.min(MAX_TIMEOUT).saturating_sub(start.elapsed());
@@ -282,8 +314,11 @@ fn list(
         let page: ModelsPage = serde_json::from_slice(&response.body)
             .map_err(|_| bad_response("invalid OpenAI API model list"))?;
         for model in page.data {
-            if is_candidate(&model.id) && !models.contains(&model.id) {
-                models.push(model.id);
+            if valid_model_id(&model.id)
+                && !model.id.contains(key)
+                && model_ids.insert(model.id.clone())
+            {
+                models.push(model);
             }
         }
         if !page.has_more {
@@ -292,7 +327,7 @@ fn list(
         // The cursor is sent only as a safe single query value at the fixed origin.
         after = Some(
             page.last_id
-                .filter(|id| valid_model_id(id) && id != key && seen.insert(id.clone()))
+                .filter(|id| valid_model_id(id) && !id.contains(key) && seen.insert(id.clone()))
                 .ok_or_else(|| bad_response("invalid or repeated OpenAI model list cursor"))?,
         );
     }
@@ -301,7 +336,7 @@ fn list(
     }
     if models.is_empty() {
         return Err(HashaiError::ModelUnavailable(
-            "OpenAI API returned no documented compatible model candidates for this key".to_owned(),
+            "OpenAI API returned no selectable model IDs for this key".to_owned(),
         ));
     }
     Ok(models)
@@ -335,7 +370,7 @@ fn generate_with(
             "invalid stored OpenAI key".to_owned(),
         ));
     }
-    if !is_candidate(request.model) {
+    if !valid_model_id(request.model) || request.model.contains(key) {
         return Err(unavailable());
     }
     let response = transport.exchange(
@@ -401,11 +436,11 @@ fn generate_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    const KEY: &str = "test-fixture-synthetic-secret";
+    const KEY: &str = "mock-key";
     struct Mock(RefCell<Vec<(u16, Value)>>, RefCell<Vec<Request>>);
 
     impl Transport for Mock {
@@ -426,8 +461,26 @@ mod tests {
         }
     }
 
+    pub(crate) fn mock_setup_catalog(key: &str) -> Result<Vec<Model>, HashaiError> {
+        let mock = Mock(
+            RefCell::new(vec![(
+                200,
+                json!({"data": [
+                    {"id": "fixture-other-model"},
+                    {"id": "fixture-new-model", "shutdown_date": "2028-02-29"}
+                ]}),
+            )]),
+            RefCell::default(),
+        );
+        list(&mock, key, Duration::from_secs(1), &AtomicBool::new(false))
+    }
+
     #[test]
     fn mock_generation_sends_minimal_context_without_key_and_parses_strict_output() {
+        assert_mock_generation(KEY, "fixture-new-model");
+    }
+
+    pub(crate) fn assert_mock_generation(key: &str, model: &str) {
         let mock = Mock(
             RefCell::new(vec![(
                 200,
@@ -441,9 +494,9 @@ mod tests {
         );
         let generation = generate_with(
             &mock,
-            KEY,
+            key,
             GenerateRequest {
-                model: CANDIDATES[0],
+                model,
                 os: "linux",
                 shell: "bash",
                 request: "current directory",
@@ -461,6 +514,7 @@ mod tests {
             payload["input"],
             "OS family: linux\nShell: bash\nUser request: current directory"
         );
+        assert_eq!(payload["model"], "fixture-new-model");
         assert_eq!(payload["store"], false);
         assert_eq!(payload["tools"], json!([]));
         assert_eq!(payload["text"]["format"]["strict"], true);
@@ -468,13 +522,28 @@ mod tests {
     }
 
     #[test]
-    fn mock_listing_intersects_exact_ids_and_sanitizes_errors() {
+    fn listing_rejects_pagination_cursor_with_reflected_key_without_sending_it() {
+        let mock = Mock(
+            RefCell::new(vec![(
+                200,
+                json!({"data": [{"id": "fixture-new-model"}],
+                "has_more": true, "last_id": format!("echo-{KEY}-suffix")}),
+            )]),
+            RefCell::default(),
+        );
+        let error = list(&mock, KEY, Duration::from_secs(1), &AtomicBool::new(false)).unwrap_err();
+        assert!(!error.to_string().contains(KEY));
+        assert_eq!(mock.1.borrow().len(), 1);
+    }
+
+    #[test]
+    fn mock_listing_keeps_safe_unique_ids_and_sanitizes_errors() {
         let mock = Mock(
             RefCell::new(vec![
                 (
                     200,
                     json!({"data": [
-                        {"id": CANDIDATES[0]}, {"id": "unverified-model"}, {"id": CANDIDATES[0]}
+                        {"id": "fixture-new-model", "shutdown_date": "2028-02-29"}, {"id": "unverified-model", "shutdown_date": "2027-02-29"}, {"id": "fixture-new-model"}, {"id": KEY}, {"id": format!("echo-{KEY}-suffix")}, {"id": "bad id"}, {"id": "missing-date"}, {"id": "null-date", "shutdown_date": null}, {"id": "numeric-date", "shutdown_date": 42}
                     ]}),
                 ),
                 (401, json!({"error": KEY})),
@@ -483,7 +552,20 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let timeout = Duration::from_secs(1);
-        assert_eq!(list(&mock, KEY, timeout, &cancel).unwrap(), [CANDIDATES[0]]);
+        let models = list(&mock, KEY, timeout, &cancel).unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| (m.id.as_str(), m.shutdown_date.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("fixture-new-model", Some("2028-02-29")),
+                ("unverified-model", None),
+                ("missing-date", None),
+                ("null-date", None),
+                ("numeric-date", None)
+            ]
+        );
         assert!(
             !list(&mock, KEY, timeout, &cancel)
                 .unwrap_err()
