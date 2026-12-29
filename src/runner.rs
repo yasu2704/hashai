@@ -20,7 +20,7 @@ use tempfile::NamedTempFile;
 
 use crate::{HashaiError, config::CodexConfig};
 
-const OUTPUT_SCHEMA: &str = r#"{
+pub(crate) const OUTPUT_SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
     "command": { "type": "string", "minLength": 1 },
@@ -86,6 +86,11 @@ impl CodexRunner {
         request: RunRequest,
         cancelled: &AtomicBool,
     ) -> Result<Generation, HashaiError> {
+        if request.codex.model.trim().is_empty() {
+            return Err(HashaiError::ArgumentOrConfig(
+                "no Codex model was selected".to_owned(),
+            ));
+        }
         if cancelled.load(Ordering::SeqCst) {
             return Err(HashaiError::Cancelled(
                 "Codex generation was cancelled".to_owned(),
@@ -231,7 +236,7 @@ fn supervise(
     }
 }
 
-fn set_nonblocking(stdin: &ChildStdin) -> io::Result<()> {
+pub(crate) fn set_nonblocking(stdin: &impl AsRawFd) -> io::Result<()> {
     let fd = stdin.as_raw_fd();
     // SAFETY: stdin owns a live pipe descriptor; F_GETFL takes no additional argument.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -287,7 +292,7 @@ fn retry_executable_busy<T>(
     }
 }
 
-fn terminate_process_group(child: &mut std::process::Child) -> Result<(), HashaiError> {
+pub(crate) fn terminate_process_group(child: &mut std::process::Child) -> Result<(), HashaiError> {
     let group = child.id() as i32;
     let mut leader_reaped = false;
 
@@ -413,13 +418,13 @@ impl<'de> Deserialize<'de> for Risk {
     }
 }
 
-fn parse_generation(output: &str) -> Result<Generation, HashaiError> {
-    let parsed: CodexOutput = serde_json::from_str(output).map_err(|error| {
-        HashaiError::InvalidOutput(format!("Codex returned invalid structured output: {error}"))
+pub(crate) fn parse_generation(output: &str) -> Result<Generation, HashaiError> {
+    let parsed: CodexOutput = serde_json::from_str(output).map_err(|_| {
+        HashaiError::InvalidOutput("provider returned invalid structured output".to_owned())
     })?;
     if parsed.command.trim().is_empty() {
         return Err(HashaiError::InvalidOutput(
-            "Codex returned an empty command".to_owned(),
+            "provider returned an empty command".to_owned(),
         ));
     }
     Ok(Generation {
@@ -492,7 +497,10 @@ mod tests {
                 executable: ready_process::executable(),
                 prompt: "test".to_owned(),
                 current_dir: temp.path().to_owned(),
-                codex: CodexConfig::default(),
+                codex: CodexConfig {
+                    model: "test-model".to_owned(),
+                    ..CodexConfig::default()
+                },
                 timeout: Duration::from_millis(100),
             };
             let error = runner.run(request, &flag).unwrap_err();
@@ -522,7 +530,10 @@ mod tests {
             executable,
             prompt: "test".to_owned(),
             current_dir: temp.path().to_path_buf(),
-            codex: CodexConfig::default(),
+            codex: CodexConfig {
+                model: "test-model".to_owned(),
+                ..CodexConfig::default()
+            },
             timeout: Duration::from_secs(1),
         };
 
@@ -598,7 +609,10 @@ mod tests {
                 executable,
                 prompt: "x".repeat(4 * 1024 * 1024),
                 current_dir: temp.path().to_path_buf(),
-                codex: CodexConfig::default(),
+                codex: CodexConfig {
+                    model: "test-model".to_owned(),
+                    ..CodexConfig::default()
+                },
                 timeout: Duration::from_secs(2),
             };
             let error = runner.run(request, &AtomicBool::new(false)).unwrap_err();

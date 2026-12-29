@@ -34,9 +34,24 @@ fn output_file_writer(response: &str) -> String {
     )
 }
 
+fn configure_generation(home: &Path, model: &str) {
+    let dir = home.join("hashai");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        format!("[generation]\nprovider = 'codex'\nmodel = '{model}'\n"),
+    )
+    .unwrap();
+}
+
 fn command_with(temp: &TempDir, executable: &Path) -> AssertCommand {
+    command_with_model(temp, executable, "fixture-model")
+}
+
+fn command_with_model(temp: &TempDir, executable: &Path, model: &str) -> AssertCommand {
     let config_home = temp.path().join("config-home");
     fs::create_dir(&config_home).unwrap();
+    configure_generation(&config_home, model);
     let mut command = AssertCommand::cargo_bin("hashai").unwrap();
     command
         .env("XDG_CONFIG_HOME", config_home)
@@ -224,7 +239,7 @@ fn ac7_model_and_reasoning_are_forwarded_once_without_fallback() {
         ),
     );
 
-    command_with(&temp, &fake)
+    command_with_model(&temp, &fake, "unavailable-model")
         .args([
             "generate",
             "--shell",
@@ -364,6 +379,8 @@ fn ac5_timeout_and_cancel_are_cli_e2e_errors() {
     let fake = fake_codex(&temp, &format!("touch {}\nsleep 30", shell_quote(&marker)));
     let config_home = temp.path().join("cancel-config-home");
     fs::create_dir(&config_home).unwrap();
+    configure_generation(&config_home, "fixture-model");
+    configure_generation(&config_home, "fixture-model");
     let mut child = Command::new(assert_cmd::cargo::cargo_bin("hashai"))
         .env("XDG_CONFIG_HOME", config_home)
         .env("HASHAI_CODEX_BIN", fake)
@@ -380,4 +397,30 @@ fn ac5_timeout_and_cancel_are_cli_e2e_errors() {
 
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[test]
+fn no_provider_or_model_is_inferred_for_noninteractive_or_legacy_config() {
+    let temp = TempDir::new().unwrap();
+    let marker = temp.path().join("executed");
+    let fake = fake_codex(&temp, &format!("touch {}", shell_quote(&marker)));
+    let home = temp.path().join("unselected-home");
+    let settings = home.join("hashai/config.toml");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+
+    for existing in [None, Some("[codex]\nmodel = 'legacy-model'\n")] {
+        if let Some(contents) = existing {
+            fs::write(&settings, contents).unwrap();
+        }
+        let mut cmd = AssertCommand::cargo_bin("hashai").unwrap();
+        cmd.env("XDG_CONFIG_HOME", &home)
+            .env("HASHAI_CODEX_BIN", &fake)
+            .args(["generate", "--shell", "bash", "print work directory"])
+            .assert()
+            .code(ExitCode::ArgumentOrConfig as i32)
+            .stdout("")
+            .stderr(predicates::str::contains("hashai setup"));
+        assert!(!marker.exists());
+        assert_eq!(fs::read_to_string(&settings).ok().as_deref(), existing);
+    }
 }

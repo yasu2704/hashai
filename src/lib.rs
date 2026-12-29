@@ -2,12 +2,16 @@
 
 pub mod cli;
 pub mod config;
+pub mod credentials;
+pub mod discovery;
 pub mod doctor;
 pub mod integration;
+pub mod openai;
 pub mod platform;
 pub mod prompt;
 pub mod risk;
 pub mod runner;
+pub mod setup;
 
 #[cfg(test)]
 mod integration_artifacts_tests;

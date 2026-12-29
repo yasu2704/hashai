@@ -3,7 +3,7 @@ name = "hashai"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Generate shell commands from natural language using Codex CLI"
+description = "Generate shell commands from natural language using Codex CLI or the OpenAI API"
 
 [dependencies]
 clap = { version = "4.5.54", features = ["derive"] }
@@ -16,6 +16,7 @@ ctrlc = "3.5.1"
 libc = "0.2.178"
 fs2 = "0.4.3"
 sha2 = "0.10.9"
+ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 assert_cmd = "2.1.1"

@@ -7,11 +7,13 @@ use clap::{Args, Parser, Subcommand};
 )]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Select a generation provider/model or change stored credentials.
+    Setup,
     /// Generate a shell command from a natural-language request.
     Generate(GenerateArgs),
     /// Create and manage static shell integration artifacts.
@@ -41,7 +43,7 @@ pub struct GenerateArgs {
     /// Target shell: bash, zsh, or fish.
     #[arg(long)]
     pub shell: Option<String>,
-    /// Override the user-configured model.
+    /// Legacy option; models must now be selected with setup.
     #[arg(long)]
     pub model: Option<String>,
     /// Override the user-configured reasoning effort.

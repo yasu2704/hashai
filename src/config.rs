@@ -70,6 +70,7 @@ pub struct Config {
     pub timeout_seconds: u64,
     pub shell: Shell,
     pub codex: CodexConfig,
+    pub generation: GenerationConfig,
     pub prompt: PromptConfig,
 }
 
@@ -82,6 +83,7 @@ impl Default for Config {
             timeout_seconds: 30,
             shell: Shell::Auto,
             codex: CodexConfig::default(),
+            generation: GenerationConfig::default(),
             prompt: PromptConfig::default(),
         }
     }
@@ -112,6 +114,44 @@ impl Keybinding {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Provider {
+    Codex,
+    Openai,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Openai => "openai",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GenerationConfig {
+    pub provider: Option<Provider>,
+    pub model: Option<String>,
+}
+
+impl GenerationConfig {
+    pub fn selection(&self) -> Option<(Provider, &str)> {
+        self.provider.zip(self.model.as_deref())
+    }
+}
+
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexConfig {
@@ -122,7 +162,7 @@ pub struct CodexConfig {
 impl Default for CodexConfig {
     fn default() -> Self {
         Self {
-            model: "gpt-5.6-luna".to_owned(),
+            model: String::new(),
             reasoning_effort: "low".to_owned(),
         }
     }
@@ -258,15 +298,20 @@ pub fn user_config_path() -> Result<PathBuf, HashaiError> {
 fn load_user_config() -> Result<Option<Config>, HashaiError> {
     let path = user_config_path()?;
     match fs::read_to_string(&path) {
-        Ok(contents) => toml::from_str(&contents).map(Some).map_err(|error| {
-            HashaiError::ArgumentOrConfig(format!(
-                "invalid user config {}: {error}",
-                path.display()
-            ))
-        }),
+        Ok(contents) => parse_user_config(&contents).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn parse_user_config(contents: &str) -> Result<Config, HashaiError> {
+    let config = toml::from_str(contents).map_err(|_| {
+        HashaiError::ArgumentOrConfig(
+            "invalid user config; correct config.toml before running setup".to_owned(),
+        )
+    })?;
+    validate(&config)?;
+    Ok(config)
 }
 
 /// Validates a configuration supplied through either resolution or public APIs.
@@ -291,9 +336,19 @@ pub fn validate(config: &Config) -> Result<(), HashaiError> {
             "timeout_seconds must be greater than zero".to_owned(),
         ));
     }
-    if config.codex.model.trim().is_empty() || config.codex.reasoning_effort.trim().is_empty() {
+    if config.codex.reasoning_effort.trim().is_empty() {
         return Err(HashaiError::ArgumentOrConfig(
-            "Codex model and reasoning effort must not be empty".to_owned(),
+            "Codex reasoning effort must not be empty".to_owned(),
+        ));
+    }
+    if config
+        .generation
+        .model
+        .as_deref()
+        .is_some_and(|model| !valid_model_id(model))
+    {
+        return Err(HashaiError::ArgumentOrConfig(
+            "invalid generation model ID".to_owned(),
         ));
     }
     Ok(())
